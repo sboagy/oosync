@@ -99,6 +99,13 @@ The codegen script prefers a safe local default.
 - `--databaseUrl=postgresql://...`: override DB url
 - `--config=path/to/oosync.codegen.config.json`: override config location
 
+Composite foreign keys within the selected schema are emitted as SQLite table-level
+constraints, preserving column order and update/delete actions. Strict generation
+rejects deferred, non-MATCH-SIMPLE, column-specific delete actions and
+cross-schema composite constraints; lenient
+mode skips them. `npm run test:postgres` includes isolated-schema generation,
+SQLite enforcement, emitted TypeScript compilation and drift-check coverage.
+
 ## Sync diagnostics (consumer-facing)
 
 The schema-agnostic worker can optionally emit extra diagnostic lines for troubleshooting sync performance.

@@ -253,7 +253,13 @@ interface IForeignKeyRow {
   constraint_name: string;
   column_name: string;
   ref_table_name: string;
+  ref_schema_name: string;
   ref_column_name: string;
+  on_delete: string;
+  on_update: string;
+  match_type: string;
+  is_deferrable: boolean;
+  has_delete_column_list: boolean;
   position: number;
 }
 
@@ -978,12 +984,19 @@ async function introspect(params: {
         con.conname as constraint_name,
         src.attname as column_name,
         refcl.relname as ref_table_name,
+        refn.nspname as ref_schema_name,
         refatt.attname as ref_column_name,
+        con.confdeltype as on_delete,
+        con.confupdtype as on_update,
+        con.confmatchtype as match_type,
+        con.condeferrable as is_deferrable,
+        con.confdelsetcols is not null as has_delete_column_list,
         srccols.ordinality as position
       from pg_constraint con
       join pg_class cl on cl.oid = con.conrelid
       join pg_namespace n on n.oid = cl.relnamespace
       join pg_class refcl on refcl.oid = con.confrelid
+      join pg_namespace refn on refn.oid = refcl.relnamespace
       join unnest(con.conkey) with ordinality as srccols(attnum, ordinality) on true
       join pg_attribute src on src.attrelid = con.conrelid and src.attnum = srccols.attnum
       join unnest(con.confkey) with ordinality as refcols(attnum, ordinality) on refcols.ordinality = srccols.ordinality
@@ -1868,9 +1881,16 @@ function getCollectionPullRule(params: {
   for (const fk of params.foreignKeys) {
     const parentOwner = params.tableOwnerColumn.get(fk.ref_table_name);
     const parentCore = params.tableRegistryCore[fk.ref_table_name];
-    if (!parentOwner || !parentCore || Array.isArray(parentCore.primaryKey)) {
+    if (
+      !parentOwner ||
+      !parentCore ||
+      Array.isArray(parentCore.primaryKey) ||
+      fk.ref_column_name !== parentCore.primaryKey
+    ) {
       continue;
     }
+    // Collections contain parent primary-key values. A composite FK also
+    // includes scope columns, which must never be matched against those IDs.
     const collection = `${toCamelCase(fk.ref_table_name)}Ids`;
     if (!(collection in params.collections)) continue;
     candidates.push({ column: fk.column_name, collection });
@@ -2084,19 +2104,13 @@ function mergeWorkerConfigs(defaults: unknown, overrides: unknown): unknown {
 }
 
 function buildForeignKeyByTableColumn(
-  foreignKeysByConstraint: Map<string, IForeignKeyRow[]>,
-  strict: boolean
+  foreignKeysByConstraint: Map<string, IForeignKeyRow[]>
 ): Map<string, IForeignKeyRow> {
   const fkByTableCol = new Map<string, IForeignKeyRow>();
-  for (const [key, rows] of foreignKeysByConstraint.entries()) {
-    if (rows.length !== 1) {
-      if (strict) {
-        throw new Error(
-          `Unsupported composite foreign key: ${key} (${rows.length} columns). Use --lenient to skip.`
-        );
-      }
-      continue;
-    }
+  for (const rows of foreignKeysByConstraint.values()) {
+    // Composite references must remain one tuple constraint, not independent
+    // column references (the referenced columns may not be individually unique).
+    if (rows.length !== 1) continue;
     const foreignKey = rows[0];
     fkByTableCol.set(
       `${foreignKey.table_name}::${foreignKey.column_name}`,
@@ -2104,6 +2118,57 @@ function buildForeignKeyByTableColumn(
     );
   }
   return fkByTableCol;
+}
+
+function buildCompositeForeignKeyItems(params: {
+  schema: string;
+  tableName: string;
+  foreignKeysByConstraint: Map<string, IForeignKeyRow[]>;
+  tableIdentByName: Map<string, string>;
+  strict: boolean;
+}): string[] {
+  const actions: Record<string, string> = {
+    a: "no action",
+    r: "restrict",
+    c: "cascade",
+    n: "set null",
+    d: "set default",
+  };
+  return getGroupedRowsForTable(
+    params.foreignKeysByConstraint,
+    params.tableName
+  ).flatMap((rows) => {
+    if (rows.length < 2) return [];
+    const sorted = getSortedRowsByPosition(rows);
+    const first = sorted[0];
+    const parent = params.tableIdentByName.get(first.ref_table_name);
+    // SQLite cannot preserve cross-schema references, MATCH FULL, or deferred
+    // constraints through Drizzle's FK builder. Never silently weaken strict output.
+    if (
+      !parent ||
+      first.ref_schema_name !== params.schema ||
+      first.match_type !== "s" ||
+      first.is_deferrable ||
+      first.has_delete_column_list ||
+      !actions[first.on_delete] ||
+      !actions[first.on_update]
+    ) {
+      if (params.strict) {
+        throw new Error(
+          `Unsupported composite foreign key semantics: ${params.tableName}::${first.constraint_name}. Use --lenient to skip.`
+        );
+      }
+      return [];
+    }
+    const parentRef = first.ref_table_name === params.tableName ? "t" : parent;
+    const columns = sorted.map((row) => `t.${safeIdentifier(row.column_name)}`);
+    const foreignColumns = sorted.map(
+      (row) => `${parentRef}.${safeIdentifier(row.ref_column_name)}`
+    );
+    return [
+      `foreignKey({ name: ${JSON.stringify(first.constraint_name)}, columns: [${columns.join(", ")}], foreignColumns: [${foreignColumns.join(", ")}] }).onDelete(${JSON.stringify(actions[first.on_delete])}).onUpdate(${JSON.stringify(actions[first.on_update])})`,
+    ];
+  });
 }
 
 function assertKnownColumnType(params: {
@@ -2291,6 +2356,9 @@ function buildIndexItems(params: {
 }
 
 function buildSqliteConfigItems(params: {
+  schema: string;
+  foreignKeysByConstraint: Map<string, IForeignKeyRow[]>;
+  tableIdentByName: Map<string, string>;
   tableName: string;
   pkCols: IConstraintColumnRow[];
   uniqueByTableConstraint: Map<string, IConstraintColumnRow[]>;
@@ -2305,6 +2373,7 @@ function buildSqliteConfigItems(params: {
     configItems.push(`primaryKey({ columns: [${pkProps}] })`);
   }
   configItems.push(
+    ...buildCompositeForeignKeyItems(params),
     ...buildUniqueConstraintItems(
       params.uniqueByTableConstraint,
       params.tableName
@@ -2319,6 +2388,8 @@ function buildSqliteConfigItems(params: {
 }
 
 function buildSqliteTableLines(params: {
+  schema: string;
+  foreignKeysByConstraint: Map<string, IForeignKeyRow[]>;
   tableName: string;
   ident: string;
   tableColumns: IColumnRow[];
@@ -2381,10 +2452,7 @@ function buildSchemaTs(params: {
   );
   const tables = getSchemaTableNames(params.columns);
   const tableIdentByName = createTableIdentifierMap(tables);
-  const fkByTableCol = buildForeignKeyByTableColumn(
-    fkByTableConstraint,
-    params.strict
-  );
+  const fkByTableCol = buildForeignKeyByTableColumn(fkByTableConstraint);
 
   // Generate table definitions first so we can compute which drizzle
   // builders are actually used (avoids unused-import lint errors).
@@ -2392,6 +2460,8 @@ function buildSchemaTs(params: {
     const ident = tableIdentByName.get(tableName);
     return ident
       ? buildSqliteTableLines({
+          schema: params.schema,
+          foreignKeysByConstraint: fkByTableConstraint,
           tableName,
           ident,
           tableColumns: getSortedTableColumns(colsByTable, tableName),
@@ -2407,6 +2477,7 @@ function buildSchemaTs(params: {
 
   const tableContent = tableLines.join("\n");
   const ALL_SQLITE_BUILDERS = [
+    "foreignKey",
     "index",
     "integer",
     "primaryKey",

@@ -107,6 +107,18 @@ Artifact flow is how schema facts become runtime contract:
 
 The key architectural point is that schema agreement is generated, not maintained manually in multiple places.
 
+SQLite schema generation preserves same-schema, non-deferrable MATCH SIMPLE
+composite foreign keys as table-level Drizzle constraints, including column
+pairing and ON UPDATE/DELETE actions. Single-column references retain their
+existing output. Strict generation rejects composite constraints whose semantics
+cannot be represented (cross-schema references, MATCH FULL, deferral or
+column-specific SET NULL/DEFAULT actions); lenient
+mode skips those constraints. The generated Worker schema remains a query mapping;
+Postgres migrations own server-side constraint enforcement. Integration tests
+exercise generated constraint metadata, SQLite enforcement and drift detection.
+Collection pull-rule inference uses only the component referencing the parent
+primary key, never a composite constraint's additional scope columns.
+
 When configured, codegen can also emit thin browser wrapper files so consumers keep only app-specific hooks and config by hand instead of duplicating sql.js bootstrap and runtime-wiring boilerplate.
 
 ## Runtime Flow
