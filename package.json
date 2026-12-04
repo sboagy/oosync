@@ -46,7 +46,7 @@
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "drizzle-orm": "^0.45.4",
     "jose": "^6.2.18",
-    "postgres": "^4.1.1"
+    "postgres": "^4.2.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",
