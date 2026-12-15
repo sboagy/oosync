@@ -1,20 +1,19 @@
 /**
- * Sync Push Queue Operations
- *
- * Handles reading and updating the trigger-populated sync_push_queue table.
- * This is the client-side queue of changes to push to the server.
- * Note: Different from the server's sync_change_log which is stateless.
- *
- * @module lib/sync/outbox
+ * Manage local edits waiting in SQLite's trigger-populated sync_push_queue.
+ * Read queued operations and current rows for upload, identify keys that still
+ * need protection during downloads, and record upload outcomes or retries.
  */
 
 import { and, asc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import type { AnySQLiteTable } from "drizzle-orm/sqlite-core";
+import { rowKey } from "../shared/row-keys";
+import type { RowContract } from "../shared/row-sync";
 import { getPrimaryKey } from "../shared/table-meta";
 import { toCamelCase } from "./casing";
 import {
   getSyncRuntime,
   type SqliteDatabase,
+  type SqliteRawDatabase,
   type SyncableTableName,
   type SyncPushQueueTable,
 } from "./runtime-context";
@@ -56,14 +55,7 @@ function hasDrizzleColumn(tableName: string, columnName: string): boolean {
 
 function randomHexId(bytesLength = 16): string {
   const bytes = new Uint8Array(bytesLength);
-  const cryptoObj = globalThis.crypto;
-  if (cryptoObj && "getRandomValues" in cryptoObj) {
-    cryptoObj.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < bytes.length; i++) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
+  globalThis.crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -96,15 +88,17 @@ export interface OutboxItem {
  */
 export async function getPendingOutboxItems(
   db: SqliteDatabase,
-  limit = 100
+  limit = 100,
+  offset = 0
 ): Promise<OutboxItem[]> {
   const queue = getSyncPushQueueTable();
-  const items = await db
+  const query = db
     .select()
     .from(queue)
     .where(eq(queue.status, "pending"))
-    .orderBy(asc(queue.changedAt))
+    .orderBy(asc(queue.changedAt), sql.raw("rowid"))
     .limit(limit);
+  const items = await (offset ? query.offset(offset) : query);
 
   return items as OutboxItem[];
 }
@@ -184,7 +178,7 @@ export async function backfillOutboxForTable(
     `SELECT ${selectCols} FROM "${tableName}" WHERE "${lastModifiedCol}" >= '${sinceIso}'${deviceClause}`
   );
 
-  const rows = (await db.all(query)) as Array<Record<string, unknown>>;
+  const rows = db.all<Record<string, string | number | null>>(query);
   if (rows.length === 0) return 0;
 
   const rowIds = rows
@@ -194,9 +188,7 @@ export async function backfillOutboxForTable(
       }
       if (typeof primaryKey === "string") {
         const value = row[primaryKey];
-        return typeof value === "undefined" || value === null
-          ? ""
-          : String(value);
+        return value === undefined || value === null ? "" : String(value);
       }
       return "";
     })
@@ -387,7 +379,7 @@ export async function getOutboxStats(db: SqliteDatabase): Promise<{
   // The outbox can grow large (especially when offline), and selecting all rows
   // will allocate a huge array and can crash the tab.
   // Also keep this to a single SQL statement to minimize raw SQLite statement churn.
-  const rows = await db.all(sql`
+  const rows = db.all(sql`
     SELECT
       SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
       SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress,
@@ -441,9 +433,11 @@ export function parseRowId(rowId: string): string | Record<string, unknown> {
  */
 export async function clearOldOutboxItems(
   db: SqliteDatabase,
-  olderThanMs: number = 7 * 24 * 60 * 60 * 1000 // 7 days default
+  olderThanMs: number = 7 * 24 * 60 * 60 * 1000, // 7 days default
+  protectedTables?: readonly string[] | null
 ): Promise<void> {
   const queue = getSyncPushQueueTable();
+  if (protectedTables === null) return;
   const cutoff = new Date(Date.now() - olderThanMs).toISOString();
 
   // Get failed items older than cutoff and delete them
@@ -459,8 +453,21 @@ export async function clearOldOutboxItems(
       .from(queue)
       .where(eq(queue.id, item.id))
       .limit(1);
-    if (fullItem[0] && fullItem[0].changedAt < cutoff) {
-      await db.delete(queue).where(eq(queue.id, item.id));
+    if (
+      fullItem[0] &&
+      !protectedTables?.includes(fullItem[0].tableName) &&
+      fullItem[0].changedAt < cutoff
+    ) {
+      await db
+        .delete(queue)
+        .where(
+          and(
+            eq(queue.id, item.id),
+            eq(queue.status, "failed"),
+            eq(queue.tableName, fullItem[0].tableName),
+            eq(queue.changedAt, fullItem[0].changedAt)
+          )
+        );
     }
   }
 }
@@ -518,7 +525,23 @@ export async function fetchLocalRowByPrimaryKey(
 
   const { tableRegistry } = getRuntime();
   const primaryKey = getPrimaryKey(tableRegistry, tableName);
-  const parsedRowId = parseRowId(rowId);
+  const contract = tableRegistry[tableName]?.rowSync;
+  if (contract) {
+    const key = queuedKey(contract, rowId);
+    const columns = getTableColumns(table);
+    const predicates = Object.entries(key).map(([name, value]) =>
+      eq(columns[toCamelCase(name)], value)
+    );
+    return (
+      (
+        await db
+          .select()
+          .from(table)
+          .where(and(...predicates))
+          .limit(1)
+      )[0] ?? null
+    );
+  }
 
   // Fetch all rows from table and filter in memory.
   // This is simpler than trying to do dynamic column access in Drizzle.
@@ -528,8 +551,8 @@ export async function fetchLocalRowByPrimaryKey(
   if (typeof primaryKey === "string") {
     // Simple primary key
     const pkColumnCamel = toCamelCase(primaryKey);
-    const pkValue =
-      typeof parsedRowId === "string" ? parsedRowId : String(parsedRowId);
+    // A scalar text key can itself look like JSON. Only decode composite IDs.
+    const pkValue = rowId;
 
     const matchingRow = rows.find(
       (row) => (row as Record<string, unknown>)[pkColumnCamel] === pkValue
@@ -538,8 +561,9 @@ export async function fetchLocalRowByPrimaryKey(
     return matchingRow ?? null;
   } else {
     // Composite primary key
+    const parsedRowId = parseRowId(rowId);
     if (typeof parsedRowId !== "object") {
-      throw new Error(
+      throw new TypeError(
         `Expected composite key object for table ${tableName}, got: ${rowId}`
       );
     }
@@ -558,4 +582,100 @@ export async function fetchLocalRowByPrimaryKey(
 
     return matchingRow ?? null;
   }
+}
+
+/** All queue states are blockers except the frozen IDs confirmed by this request. */
+export function pendingKeys(
+  db: SqliteRawDatabase,
+  c: RowContract,
+  confirmed: ReadonlySet<string>
+) {
+  const keys = new Set<string>();
+  const stmt = db.prepare(
+    "SELECT id,row_id,status FROM sync_push_queue WHERE table_name=?"
+  );
+  try {
+    stmt.bind([c.table]);
+    while (stmt.step()) {
+      const { id, row_id: raw, status } = stmt.getAsObject();
+      if (typeof id !== "string" || typeof raw !== "string")
+        throw new Error("Unknown queue identity");
+      if (
+        typeof status !== "string" ||
+        !["failed", "pending", "in_progress"].includes(status)
+      )
+        throw new Error("Unknown queue status");
+      if (confirmed.has(id)) continue;
+      const key = queuedKey(c, raw);
+      keys.add(JSON.stringify(key));
+    }
+    return keys;
+  } finally {
+    stmt.free();
+  }
+}
+
+export function queuedKey(c: RowContract, raw: string) {
+  const scalar = c.keys.length === 1 ? c.keys[0] : undefined;
+  const parsed = scalar
+    ? {
+        [scalar.name]: ["integer", "smallint"].includes(scalar.type)
+          ? Number(raw)
+          : raw,
+      }
+    : JSON.parse(raw);
+  if (Object.keys(parsed).length !== c.keys.length)
+    throw new Error("Ambiguous queued key");
+  const key = rowKey(c, parsed);
+  if (scalar && String(key[scalar.name]) !== raw)
+    throw new Error("Invalid queued scalar");
+  return key;
+}
+
+// Outbox entries refer to current state, not historical payloads. Freeze
+// the exact pending IDs represented by the last operation for each typed
+// key. SQLite insertion order breaks ties even for backdated edits.
+// Keep every ID on disk until the representative is actually confirmed.
+export function pendingRepresentatives(
+  db: SqliteRawDatabase,
+  allowDeletes: boolean
+) {
+  const { tableRegistry } = getRuntime();
+  const latest = new Map<string, string>();
+  const withheld = new Set<string>();
+  const earlier = new Map<string, string[]>();
+  const stmt = db.prepare(
+    "SELECT id,table_name,row_id,operation FROM sync_push_queue WHERE status='pending' ORDER BY rowid DESC"
+  );
+  try {
+    while (stmt.step()) {
+      const [id, table, raw, operation] = stmt.get();
+      if (typeof table !== "string") throw new Error("Unknown queued table");
+      const c = tableRegistry[table]?.rowSync;
+      if (!c) continue;
+      if (typeof id !== "string" || typeof raw !== "string")
+        throw new Error("Unknown queue identity");
+      const identity = JSON.stringify([table, queuedKey(c, raw)]);
+      const current = latest.get(identity);
+      // Safety mode leaves the entire key pending if it contains a delete,
+      // even when followed by a recreate.
+      if (typeof operation !== "string")
+        throw new Error("Unknown queue operation");
+      if (!allowDeletes && operation.toUpperCase() === "DELETE")
+        withheld.add(current ?? id);
+      if (current === undefined) {
+        latest.set(identity, id);
+        continue;
+      }
+
+      const ids = earlier.get(current) ?? [];
+      ids.push(id);
+      earlier.set(current, ids);
+    }
+  } finally {
+    stmt.free();
+  }
+  const current = new Set(latest.values());
+  for (const id of withheld) current.delete(id);
+  return { current, earlier };
 }

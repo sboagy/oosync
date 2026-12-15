@@ -1,3 +1,5 @@
+/** Test browser migration safeguards and outbox replay using SQLite and IndexedDB fixtures. */
+
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { IDBFactory } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,6 +41,7 @@ const clients: IBrowserSqliteClient<Record<string, unknown>>[] = [];
 function makeClient(
   options: {
     version?: number;
+    itemKey?: string[];
     syncableTables?: string[];
     hook?: IBrowserSqliteHooks["canDiscardLocalTable"];
   } = {}
@@ -57,7 +60,7 @@ function makeClient(
           hasDeletedFlag: false,
         },
         item: {
-          primaryKey: "id",
+          primaryKey: options.itemKey ?? "id",
           uniqueKeys: ["id"],
           timestamps: [],
           booleanColumns: [],
@@ -187,6 +190,33 @@ afterEach(async () => {
   for (const client of clients.splice(0)) await client.closeDb();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+});
+
+it("replays only a complete composite delete and preserves its sibling", async () => {
+  const client = makeClient({ itemKey: ["id", "part"] });
+  const db = createSqliteWasmDatabase(await initSqliteWasm());
+  try {
+    db.run("CREATE TABLE item(id TEXT, part TEXT, PRIMARY KEY(id,part))");
+    db.run("INSERT INTO item VALUES ('a','first'),('a','second')");
+    const result = client.replayOutboxBackup(db, {
+      version: 1,
+      createdAt: "2026-01-01",
+      items: [{ id: "a" }, { id: "a", part: "first" }].map((key) => ({
+        tableName: "item",
+        rowId: JSON.stringify(key),
+        operation: "DELETE",
+        changedAt: "2026-01-01",
+      })),
+    });
+    expect(result).toMatchObject({
+      applied: 1,
+      skipped: 1,
+      errors: [expect.stringContaining("Incomplete backup delete key")],
+    });
+    expect(db.exec("SELECT part FROM item")[0].values).toEqual([["second"]]);
+  } finally {
+    db.close();
+  }
 });
 
 describe("pre-rebuild guard (real SQLite and IndexedDB requests)", () => {

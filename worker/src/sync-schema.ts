@@ -1,3 +1,9 @@
+/**
+ * Build the Worker's schema adapters from consumer tables and sync policy.
+ * Translate column names and values, resolve the caller's visible rows and
+ * apply the configured write rules for each table.
+ */
+
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import type {
   PgQueryResultHKT,
@@ -47,6 +53,7 @@ export function normalizeDatetimeFields(
 }
 
 export interface TableMetaCore {
+  rowSync?: import("../../src/shared/row-sync").RowContract;
   primaryKey: string | string[];
   uniqueKeys: string[] | null;
   timestamps: string[];
@@ -77,6 +84,7 @@ export type TableMeta = TableMetaCore;
 type NumericKind = "int" | "float";
 
 export interface IWorkerCollectionConfig {
+  serverOnly?: boolean;
   table: string;
   idColumn: string;
   ownerColumn: string;
@@ -152,6 +160,7 @@ export interface IPushConfig {
 }
 
 export interface IWorkerSyncConfig {
+  maxTrackedPageBytes?: number;
   collections?: Record<string, IWorkerCollectionConfig>;
   pull?: IPullConfig;
   push?: IPushConfig;

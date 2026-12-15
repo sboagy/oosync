@@ -48,6 +48,10 @@ Common generated outputs:
 
 The default output locations are configurable via `oosync.codegen.config.json`.
 
+## SQLite runtime requirements
+
+Use a synchronous SQLite adapter and provide `globalThis.crypto.getRandomValues` for outbox backfill. The browser runtime changes trigger state synchronously. Custom runtimes with asynchronous trigger hooks must serialize local edits during the [download and restore sequence](ARCHITECTURE.md#runtime-flow).
+
 ## Postgres driver compatibility
 
 The generator and Worker use Postgres.js 4.1 or later within major version 4.
@@ -94,6 +98,7 @@ The codegen script prefers a safe local default.
 `tsx oosync/src/codegen-schema.ts` supports:
 
 - `--check`: compare on-disk outputs to generated contents
+- `--emit-incremental-migration=path.sql` writes the [initial capture migration](#opting-into-incremental-delivery) alone.
 - `--lenient`: skip some strict schema assertions
 - `--schema=public`: which Postgres schema to introspect
 - `--databaseUrl=postgresql://...`: override DB url
@@ -123,6 +128,7 @@ This file is **developer-authored**. It defines:
 - where generated artifacts should be written
 - small schema/policy overrides that cannot be reliably inferred
 - worker push/pull policy overrides
+- optional [incremental delivery](#opting-into-incremental-delivery) for complete owner replicas
 
 The goal is that this config stays **small**, because Postgres introspection + defaults cover most cases.
 
@@ -132,6 +138,7 @@ The goal is that this config stays **small**, because Postgres introspection + d
 {
   "outputs": { ... },
   "tableMeta": { ... },
+  "incrementalSync": { "tables": { ... } },
   "worker": { "config": { ... } }
 }
 ```
@@ -368,3 +375,75 @@ remains in place. RPC ownership fields require explicit protection, such as
 `omitSetProps`. Authorization remains the caller's responsibility.
 Uniqueness conflicts with another existing identity still reject the transaction.
 After changing consumer configuration, regenerate its worker artifacts.
+
+## Opting into incremental delivery
+
+Consumers can keep the existing timestamp path without changing their schema or configuration. For **complete owner replicas** there are two optional strategies. Use `snapshot` for small tables. Use `revision` for larger tables where most syncs touch a few rows. Both deliver delayed uploads and physical removals. See [delivery and recovery](ARCHITECTURE.md#incremental-delivery) for the tradeoffs.
+
+### Prerequisites
+
+Use ordinary base tables with non-null direct owners, a complete primary key and a unique unqualified log name. The supported owner types are UUID, text and varchar. Keys may also contain integer or smallint. A filtered subset, RPC, join or public audience cannot establish absence. A consumer must retain all eligible rows and their parents and reliably enqueue edits, including deletes.
+
+Here is a minimal example for a new Postgres database. An existing consumer keeps its own compatible log and UTC timestamp triggers. Run as the migration owner. Give the Worker read access and give invoker-rights legacy writers access to insert the name and time and update the time. Reserve log maintenance for the owner.
+
+```sql
+CREATE TABLE public.sync_change_log (
+  table_name text PRIMARY KEY,
+  changed_at text NOT NULL
+);
+CREATE TABLE public.bookmark (
+  bookmark_ref uuid PRIMARY KEY,
+  reader_ref uuid NOT NULL,
+  last_modified_at text NOT NULL
+);
+CREATE TABLE public.reading (
+  volume_ref text, session_ref integer, account_ref text NOT NULL,
+  last_modified_at text NOT NULL,
+  PRIMARY KEY (volume_ref, session_ref)
+);
+CREATE FUNCTION public.touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO public.sync_change_log(table_name,changed_at)
+  VALUES (TG_TABLE_NAME, to_char(clock_timestamp() AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+  ON CONFLICT(table_name) DO UPDATE SET changed_at=excluded.changed_at;
+  RETURN NULL;
+END $$;
+CREATE TRIGGER touch AFTER INSERT OR UPDATE OR DELETE ON public.bookmark
+  FOR EACH ROW EXECUTE FUNCTION public.touch();
+CREATE TRIGGER touch AFTER INSERT OR UPDATE OR DELETE ON public.reading
+  FOR EACH ROW EXECUTE FUNCTION public.touch();
+```
+
+Merge the following into `oosync.codegen.config.json`. Keep the consumer's output paths and existing syncable tables.
+
+```json
+{
+  "tableMeta": { "syncableTables": ["bookmark", "reading"] },
+  "incrementalSync": {
+    "tables": {
+      "bookmark": { "strategy": "revision" },
+      "reading": { "strategy": "snapshot" }
+    }
+  },
+  "worker": {
+    "config": {
+      "pull": {
+        "tableRules": {
+          "bookmark": { "kind": "eqUserId", "column": "reader_ref" },
+          "reading": { "kind": "eqUserId", "column": "account_ref" }
+        }
+      }
+    }
+  }
+}
+```
+
+1. Point `OOSYNC_DATABASE_URL` at the intended pre-install database. Run `npx tsx node_modules/oosync/src/codegen-schema.ts --emit-incremental-migration=migrations/001_delivery.sql` from the application. The directory must exist. This writes only a new SQL file and refuses overwrite or `--check`.
+2. Review schema ownership, timestamp triggers, permissions and migration lock time. Apply the SQL with the application's migration runner. The script initializes the entire configured set together. A later strategy or membership change requires a reviewed forward migration and reconciliation.
+3. Run the same generator without the emission flag, then with `--check`. Missing or mismatched capture blocks generation. A stale output needs regeneration. Deploy the compatible migration, Worker, then client in that order.
+4. Supply the generated registry to both runtimes. Pass the enabled table names to `clearOldOutboxItems(db, undefined, protectedNames)` before startup cleanup. Pass `null` to skip cleanup when the set is unknown. Audit unresolved work on existing devices first.
+
+The Worker setting `maxTrackedPageBytes` defaults to 1 MiB of UTF-8 JSON per table. Configure cursor signing for paged results. A `serverOnly: true` collection rejects request overrides. `npm run test:postgres` exercises the example in disposable local schemas with both strategy assignments.
+
+A tracked table can wait for an unsent edit while legacy tables advance. Inspect `rowSync.held` for held progress and `errors` for blocked reads. A manual full download keeps the current checkpoint. For a stale first replica or a changed server history, preserve all device-only work and verify the server copy before rebuilding the device database. See [delivery and recovery](ARCHITECTURE.md#incremental-delivery) for confirmation, retry and rollback limits.

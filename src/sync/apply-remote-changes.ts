@@ -1,7 +1,13 @@
+/**
+ * Apply timestamp-based downloads to SQLite through table adapters.
+ * Normalize values for SQLite, resolve local conflicts and apply changes
+ * without queuing another upload. Complete replicas use row-apply instead.
+ */
+
 import type { SyncChange } from "@oosync/shared/protocol";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql as sqliteSql } from "drizzle-orm";
 import type { AnySQLiteColumn, AnySQLiteTable } from "drizzle-orm/sqlite-core";
-import { getAdapter, type SyncableTableName } from "./adapters";
+import { getAdapter, type TableAdapter } from "./adapters";
 import { toCamelCase } from "./casing";
 import { getSyncRuntime, type SqliteDatabase } from "./runtime-context";
 
@@ -52,18 +58,182 @@ export const sanitizeDataForSqliteBinding = (data: Record<string, unknown>) => {
   return sanitized;
 };
 
-export async function applyRemoteChangesToLocalDb(params: {
+// An incomplete primary key must never turn a single-row delete into a wider one.
+function deleteRemoteRow(
+  db: SqliteDatabase,
+  table: DynamicSQLiteTable,
+  adapter: TableAdapter,
+  change: SyncChange
+) {
+  const data = adapter.toLocal(change.data);
+  const keys =
+    typeof adapter.primaryKey === "string"
+      ? [adapter.primaryKey]
+      : adapter.primaryKey;
+  const conditions = [];
+  for (const key of keys) {
+    const name = toCamelCase(key);
+    if (data[name] === undefined) {
+      getSyncRuntime().logger.warn(
+        `[SyncEngine] Missing PK value for ${change.table}.${key} during delete`,
+        { rowId: change.rowId }
+      );
+      return false;
+    }
+    const column = getTableColumn(table, name, change.table);
+    if (!column) return false;
+    conditions.push(eq(column, data[name]));
+  }
+  if (!conditions.length) return false;
+  db.delete(table)
+    .where(and(...conditions, currentEnough(table, change)))
+    .run();
+  return true;
+}
+
+// Compare inside the write so a delayed response cannot overwrite a newer
+// local edit. SQLite normalizes equivalent timestamps with different offsets.
+function currentEnough(table: DynamicSQLiteTable, change: SyncChange) {
+  return table.lastModifiedAt
+    ? sqliteSql`coalesce(julianday(${table.lastModifiedAt}) <= julianday(${change.lastModifiedAt}), 1)`
+    : undefined;
+}
+
+function upsertRemoteRow(
+  db: SqliteDatabase,
+  table: DynamicSQLiteTable,
+  adapter: TableAdapter,
+  change: SyncChange
+) {
+  const data = sanitizeDataForSqliteBinding(change.data);
+  const setWhere = currentEnough(table, change);
+  const write = (keys: readonly string[], set: Record<string, unknown>) => {
+    const target = keys
+      .map((k) => getTableColumn(table, toCamelCase(k), change.table))
+      .filter((column): column is AnySQLiteColumn => column !== null);
+    if (!target.length || target.length !== keys.length)
+      throw new Error("missing conflict target columns");
+    db.insert(table)
+      .values(data)
+      .onConflictDoUpdate({ target, setWhere, set })
+      .run();
+  };
+  const { primaryKey, conflictKeys } = adapter;
+  try {
+    write(typeof primaryKey === "string" ? [primaryKey] : primaryKey, data);
+  } catch (error) {
+    // A natural key can already belong to a different local ID. Partial
+    // indexes may report only a subset of their columns in the error.
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      primaryKey !== "id" ||
+      !conflictKeys ||
+      !message.includes("UNIQUE constraint failed:") ||
+      !conflictKeys.some((k) => message.includes(k))
+    )
+      throw error;
+    const { id: _ignoredId, ...withoutId } = data;
+    write(
+      conflictKeys,
+      conflictKeys.length === 1 && conflictKeys[0] === "id" ? data : withoutId
+    );
+  }
+}
+
+interface ApplyOptions {
   localDb: SqliteDatabase;
   changes: SyncChange[];
   deferForeignKeyFailuresTo?: SyncChange[];
   onTriggersRestored?: (triggersSuppressedAt: string) => Promise<void>;
-}): Promise<{
+}
+interface ApplyResult {
   synced: number;
   failed: number;
   errors: string[];
   affectedTables: Set<string>;
-}> {
-  const { changes, deferForeignKeyFailuresTo, onTriggersRestored } = params;
+}
+
+function handleApplyFailure(
+  change: SyncChange,
+  e: unknown,
+  params: ApplyOptions,
+  result: ApplyResult
+) {
+  const { schema, logger } = getSyncRuntime();
+  // A pending edit to this legacy row wins. A guard on a different
+  // table means a dependent blocked a cascade and must still fail.
+  if (
+    !schema.tableRegistry[change.table]?.rowSync &&
+    e instanceof Error &&
+    e.message.endsWith(`Pending local edit: ${change.table}`)
+  )
+    return;
+  if (isForeignKeyConstraintFailure(e)) {
+    params.deferForeignKeyFailuresTo?.push(change);
+    return;
+  }
+
+  result.failed += 1;
+  const errorMsg = e instanceof Error ? e.message : "Unknown error";
+  result.errors.push(`${change.table}:${change.rowId}: ${errorMsg}`);
+  logger.error(
+    `[SyncEngine] Failed to apply change to ${change.table} rowId=${change.rowId}:`,
+    e
+  );
+}
+
+function applyBatch(params: ApplyOptions, result: ApplyResult) {
+  const { schema, localSchema, logger } = getSyncRuntime();
+  const { tableSyncOrder, tableToSchemaKey } = schema;
+  const { changes } = params;
+  // Sort changes by dependency to avoid FK violations.
+  // Inserts/updates: parent tables first. Deletes: child tables first.
+  const sortedChanges = [...changes].sort((a, b) => {
+    const orderA = tableSyncOrder[a.table] ?? 100;
+    const orderB = tableSyncOrder[b.table] ?? 100;
+
+    if (a.deleted && b.deleted) return orderB - orderA;
+    if (!a.deleted && !b.deleted) return orderA - orderB;
+    if (a.deleted) return 1;
+    if (b.deleted) return -1;
+    return orderA - orderB;
+  });
+
+  for (const change of sortedChanges) {
+    result.affectedTables.add(change.table);
+    const adapter = getAdapter(change.table);
+
+    const schemaKey = tableToSchemaKey[change.table] || change.table;
+    const table = (
+      localSchema as Record<string, DynamicSQLiteTable | undefined>
+    )[schemaKey];
+
+    if (!table) {
+      logger.warn(
+        `[SyncEngine] Table not found in local schema: ${change.table} (key: ${schemaKey})`
+      );
+      continue;
+    }
+
+    try {
+      if (
+        change.deleted &&
+        !deleteRemoteRow(params.localDb, table, adapter, change)
+      )
+        continue;
+      if (!change.deleted)
+        upsertRemoteRow(params.localDb, table, adapter, change);
+      result.synced += 1;
+    } catch (e) {
+      handleApplyFailure(change, e, params, result);
+    }
+  }
+}
+
+export async function applyRemoteChangesToLocalDb(
+  params: ApplyOptions
+): Promise<ApplyResult> {
+  const { changes, onTriggersRestored } = params;
   const result = {
     synced: 0,
     failed: 0,
@@ -76,235 +246,42 @@ export async function applyRemoteChangesToLocalDb(params: {
   const runtime = getSyncRuntime();
   const {
     schema,
-    localSchema,
     getSqliteInstance,
     suppressSyncTriggers,
     enableSyncTriggers,
   } = runtime;
-  const { tableSyncOrder, tableToSchemaKey } = schema;
   const logger = runtime.logger;
 
   const sqliteInstance = await getSqliteInstance();
   if (!sqliteInstance) return result;
 
+  const tracked = Object.values(schema.tableRegistry).some((m) => m.rowSync);
+  if (
+    tracked &&
+    sqliteInstance.exec(
+      "SELECT disabled FROM sync_trigger_control WHERE id=1"
+    )[0]?.values[0]?.[0] !== 0
+  )
+    throw new Error("Sync capture already suppressed");
   const triggersSuppressedAt = new Date().toISOString();
-  suppressSyncTriggers(sqliteInstance);
-
+  // The browser hooks are synchronous. Await only injected async hooks so
+  // the ordinary SQLite write batch never yields with capture disabled.
+  const suppression = suppressSyncTriggers(sqliteInstance);
   try {
-    // Sort changes by dependency to avoid FK violations.
-    // Inserts/updates: parent tables first. Deletes: child tables first.
-    const sortedChanges = [...changes].sort((a, b) => {
-      const orderA = tableSyncOrder[a.table] ?? 100;
-      const orderB = tableSyncOrder[b.table] ?? 100;
-
-      if (a.deleted && b.deleted) return orderB - orderA;
-      if (!a.deleted && !b.deleted) return orderA - orderB;
-      if (a.deleted) return 1;
-      if (b.deleted) return -1;
-      return orderA - orderB;
-    });
-
-    for (const change of sortedChanges) {
-      result.affectedTables.add(change.table);
-      const adapter = getAdapter(change.table as SyncableTableName);
-
-      const schemaKey = tableToSchemaKey[change.table] || change.table;
-      const table = (
-        localSchema as Record<string, DynamicSQLiteTable | undefined>
-      )[schemaKey];
-
-      if (!table) {
-        logger.warn(
-          `[SyncEngine] Table not found in local schema: ${change.table} (key: ${schemaKey})`
-        );
-        continue;
-      }
-
-      // Compare inside the write, not in a separate SELECT: local edits can
-      // arrive while a push/pull request is in flight. Normalize timestamps in
-      // SQLite because equivalent ISO values can use different offsets/separators.
-      // Tables without sync timestamps retain their existing behavior.
-      const lastModifiedColumn = table.lastModifiedAt;
-      const remoteIsCurrent = lastModifiedColumn
-        ? sql`coalesce(julianday(${lastModifiedColumn}) <= julianday(${change.lastModifiedAt}), 1)`
-        : undefined;
-
-      try {
-        if (change.deleted) {
-          // Delete local
-          const pk = adapter.primaryKey;
-          const localKeyData = adapter.toLocal(change.data);
-
-          if (Array.isArray(pk)) {
-            const conditions = pk
-              .map((k) => {
-                const columnKey = toCamelCase(k);
-                const value = localKeyData[columnKey];
-                if (typeof value === "undefined") {
-                  logger.warn(
-                    `[SyncEngine] Missing PK value for ${change.table}.${k} during delete`,
-                    { rowId: change.rowId }
-                  );
-                  return null;
-                }
-                const column = getTableColumn(table, columnKey, change.table);
-                return column ? eq(column, value) : null;
-              })
-              .filter((c): c is ReturnType<typeof eq> => c !== null);
-
-            if (conditions.length !== pk.length) {
-              continue;
-            }
-            await params.localDb
-              .delete(table)
-              .where(and(...conditions, remoteIsCurrent))
-              .run();
-          } else if (typeof pk === "string") {
-            const columnKey = toCamelCase(pk);
-            const value = localKeyData[columnKey];
-            if (typeof value === "undefined") {
-              logger.warn(
-                `[SyncEngine] Missing PK value for ${change.table}.${pk} during delete`,
-                { rowId: change.rowId }
-              );
-              continue;
-            }
-            const column = getTableColumn(table, columnKey, change.table);
-            if (!column) {
-              continue;
-            }
-            await params.localDb
-              .delete(table)
-              .where(and(eq(column, value), remoteIsCurrent))
-              .run();
-          }
-        } else {
-          // Upsert local
-          const sanitizedData = sanitizeDataForSqliteBinding(change.data);
-
-          const adapterPk = adapter.primaryKey;
-          const conflictTarget = Array.isArray(adapterPk)
-            ? adapterPk
-                .map((k) => getTableColumn(table, toCamelCase(k), change.table))
-                .filter((column): column is AnySQLiteColumn => column !== null)
-            : getTableColumn(
-                table,
-                toCamelCase(adapterPk as string),
-                change.table
-              );
-
-          if (
-            (Array.isArray(conflictTarget) && conflictTarget.length === 0) ||
-            (!Array.isArray(conflictTarget) && conflictTarget === null)
-          ) {
-            result.failed += 1;
-            result.errors.push(
-              `${change.table}:${change.rowId}: missing conflict target columns`
-            );
-            continue;
-          }
-
-          // Some tables have a natural composite unique key (adapter.conflictKeys)
-          // in addition to a synthetic PK (id). If we only upsert by id, an insert
-          // can fail on the composite unique constraint when the same logical row
-          // exists locally with a different id.
-          const compositeKeys = adapter.conflictKeys;
-          const isSingleIdPk =
-            !Array.isArray(adapter.primaryKey) && adapter.primaryKey === "id";
-
-          if (isSingleIdPk && compositeKeys) {
-            try {
-              await params.localDb
-                .insert(table)
-                .values(sanitizedData)
-                .onConflictDoUpdate({
-                  target: conflictTarget,
-                  setWhere: remoteIsCurrent,
-                  set: sanitizedData,
-                })
-                .run();
-            } catch (e) {
-              const errorMsg = e instanceof Error ? e.message : String(e);
-              // Use `some` instead of `every` so that partial unique indexes
-              // (e.g. `CREATE UNIQUE INDEX ... WHERE user_id IS NULL`) also
-              // trigger this fallback.  A partial index produces an error
-              // mentioning only the indexed columns, not all composite keys.
-              const isCompositeUniqueViolation =
-                errorMsg.includes("UNIQUE constraint failed:") &&
-                compositeKeys.some(
-                  (k) =>
-                    errorMsg.includes(`${change.table}.${k}`) ||
-                    errorMsg.includes(k)
-                );
-
-              if (!isCompositeUniqueViolation) {
-                throw e;
-              }
-
-              const compositeTarget = compositeKeys
-                .map((k) => getTableColumn(table, toCamelCase(k), change.table))
-                .filter((column): column is AnySQLiteColumn => column !== null);
-
-              if (compositeTarget.length !== compositeKeys.length) {
-                throw new Error(
-                  `Missing composite conflict target columns for ${change.table}`
-                );
-              }
-
-              await params.localDb
-                .insert(table)
-                .values(sanitizedData)
-                .onConflictDoUpdate({
-                  target: compositeTarget,
-                  setWhere: remoteIsCurrent,
-                  set:
-                    compositeKeys.length === 1 && compositeKeys[0] === "id"
-                      ? sanitizedData
-                      : ((): Record<string, unknown> => {
-                          const { id: _ignoredId, ...rest } =
-                            sanitizedData as Record<string, unknown>;
-                          return rest;
-                        })(),
-                })
-                .run();
-            }
-          } else {
-            await params.localDb
-              .insert(table)
-              .values(sanitizedData)
-              .onConflictDoUpdate({
-                target: conflictTarget,
-                setWhere: remoteIsCurrent,
-                set: sanitizedData,
-              })
-              .run();
-          }
-        }
-        result.synced += 1;
-      } catch (e) {
-        if (isForeignKeyConstraintFailure(e)) {
-          if (deferForeignKeyFailuresTo) {
-            deferForeignKeyFailuresTo.push(change);
-          }
-          continue;
-        }
-
-        result.failed += 1;
-        const errorMsg = e instanceof Error ? e.message : "Unknown error";
-        result.errors.push(`${change.table}:${change.rowId}: ${errorMsg}`);
-        logger.error(
-          `[SyncEngine] Failed to apply change to ${change.table} rowId=${change.rowId}:`,
-          e
-        );
-      }
-    }
+    if (suppression) await suppression;
+    applyBatch(params, result);
   } finally {
-    enableSyncTriggers(sqliteInstance);
+    const restoration = enableSyncTriggers(sqliteInstance);
+    if (restoration) await restoration;
 
     if (onTriggersRestored) {
       try {
         await onTriggersRestored(triggersSuppressedAt);
       } catch (e) {
+        if (tracked) {
+          result.failed++;
+          result.errors.push("Outbox recovery failed");
+        }
         logger.warn(
           "[SyncEngine] Outbox backfill after trigger suppression failed",
           e

@@ -1,13 +1,11 @@
 /**
- * Cloudflare Worker Sync Endpoint
- *
- * Architecture:
- * - PUSH: Client sends changes → Worker applies to Postgres
- * - PULL: Worker queries sync_change_log → returns changed rows to client
- *
- * @module worker/index
+ * Handle authenticated sync requests against Postgres.
+ * Resolve the caller's scope, dispatch uploads under the configured rules and
+ * return timestamp-based changes alongside any negotiated replica pages.
+ * Write-free continuations let clients finish downloads without replaying edits.
  */
-import { and, eq, gt, lte } from "drizzle-orm";
+
+import { and, eq, gt, lte, sql as pgSql } from "drizzle-orm";
 import type {
   AnyPgColumn,
   PgQueryResultHKT,
@@ -17,12 +15,16 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import postgres from "postgres";
 import type {
+  RowSyncResponse,
   SyncChange,
   SyncRequest,
   SyncResponse,
 } from "../../src/shared/protocol";
+import { rowKey } from "../../src/shared/row-keys";
+
 import { findPostgresErrorLike } from "./db-errors";
 import { debug, setDebugEnabled } from "./debug";
+import { checkPolicy, negotiate, readStreams, verifyCapture } from "./row-sync";
 import type {
   DynamicPgTable,
   IPushTableRule,
@@ -34,8 +36,6 @@ import type {
 import { createSyncSchema, pullRuleProtectedProps } from "./sync-schema";
 import { applyUpsert, validateMutableNaturalKeys } from "./upsert";
 
-const CORE_COL_DELETED = "deleted";
-const CORE_COL_LAST_MODIFIED_AT = "last_modified_at";
 const RPC_UNBOUNDED_PAGE_LIMIT = 2_147_483_647;
 
 export interface WorkerArtifacts extends SyncSchemaDeps {
@@ -49,9 +49,11 @@ function notInitialized(name: string): never {
   );
 }
 
+let serverCollections = new Set<string>();
+let pageBytes: number | undefined;
 let schemaTables: SchemaTables | null = null;
 let SYNCABLE_TABLES: readonly string[] = [];
-let TABLE_REGISTRY: Record<string, { relationKind?: string }> = {};
+let TABLE_REGISTRY: SyncSchemaDeps["tableRegistryCore"] = {};
 
 let getPrimaryKey: (tableName: string) => string | string[] = () =>
   notInitialized("getPrimaryKey");
@@ -103,6 +105,18 @@ function getSchemaTables(): SchemaTables {
 }
 
 export function createWorker(artifacts: WorkerArtifacts) {
+  const collections = (
+    artifacts.workerSyncConfig as {
+      collections?: Record<string, { serverOnly?: boolean }>;
+    }
+  )?.collections;
+  serverCollections = new Set(
+    Object.entries(collections ?? {})
+      .filter(([, v]) => v.serverOnly)
+      .map(([k]) => k)
+  );
+  pageBytes = (artifacts.workerSyncConfig as { maxTrackedPageBytes?: number })
+    ?.maxTrackedPageBytes;
   schemaTables = artifacts.schemaTables;
 
   const schema = createSyncSchema({
@@ -128,6 +142,7 @@ export function createWorker(artifacts: WorkerArtifacts) {
   getPullRule = schema.getPullRule;
 
   for (const tableName of SYNCABLE_TABLES) {
+    checkPolicy(TABLE_REGISTRY[tableName], tableName, getPullRule(tableName));
     const pushRule = getPushRule(tableName);
     if (!pushRule?.upsert?.mutableNaturalKeyProps?.length) continue;
     const table = schemaTables[tableName];
@@ -607,7 +622,7 @@ function encodeCursorCollections(
 }
 
 async function signCursorPayload(
-  payload: InitialSyncCursorPayloadV2,
+  payload: unknown,
   secret: string
 ): Promise<string> {
   const key = await crypto.subtle.importKey(
@@ -1123,7 +1138,12 @@ async function applyUpsertWithRetry(
   pushRule: IPushTableRule | undefined
 ): Promise<void> {
   const keepProps = pushRule?.upsert?.retryMinimalPayloadKeepProps;
-  const upsertOpts = upsertOptions(change.table, pushRule);
+  const capture = TABLE_REGISTRY[change.table]?.rowSync;
+  const prop = capture ? snakeToCamel(capture.owner) : undefined;
+  const upsertOpts = {
+    ...upsertOptions(change.table, pushRule),
+    owner: prop ? { col: table[prop], prop } : undefined,
+  };
 
   try {
     await applyUpsert(
@@ -1138,23 +1158,15 @@ async function applyUpsertWithRetry(
     // Only retry when the error matches a configured retriable SQLSTATE or constraint.
     const retryOnSqlStates = pushRule?.upsert?.retryOnSqlStates;
     const retryOnConstraints = pushRule?.upsert?.retryOnConstraints;
-    const hasRetryStates = retryOnSqlStates && retryOnSqlStates.length > 0;
-    const hasRetryConstraints =
-      retryOnConstraints && retryOnConstraints.length > 0;
-
-    if (!keepProps || keepProps.length === 0) throw e;
-    if (!hasRetryStates && !hasRetryConstraints) throw e;
+    if (!keepProps?.length) throw e;
 
     const pgErr = findPostgresErrorLike(e);
     const sqlState = toOptionalString(pgErr?.code);
     const constraint = toOptionalString(pgErr?.constraint_name);
 
-    const matchesState =
-      hasRetryStates && sqlState && retryOnSqlStates?.includes(sqlState);
+    const matchesState = sqlState && retryOnSqlStates?.includes(sqlState);
     const matchesConstraint =
-      hasRetryConstraints &&
-      constraint &&
-      retryOnConstraints?.includes(constraint);
+      constraint && retryOnConstraints?.includes(constraint);
 
     if (!matchesState && !matchesConstraint) throw e;
 
@@ -1172,6 +1184,7 @@ async function applyUpsertWithRetry(
     const minimal = minimalPayload(data, [
       ...keepProps,
       ...identityProps,
+      ...(prop ? [prop] : []),
       ...keyCols.map(({ prop }) => prop),
     ]);
     await applyUpsert(
@@ -1257,15 +1270,21 @@ async function verifyJwt(
 /**
  * Apply a single change (insert/update/delete) to Postgres.
  */
+type WriteOutcome =
+  | "upsertApplied"
+  | "hardDeleteApplied"
+  | "softDeleteApplied"
+  | "authorizedDeleteAlreadyAbsent"
+  | "unknown";
 async function applyChange(
   tx: Transaction,
   change: IncomingSyncChange,
   ctx: SyncContext
-): Promise<void> {
+): Promise<WriteOutcome> {
   // Skip sync infrastructure tables
   if (!isClientSyncChange(change)) {
     debug.log(`[PUSH] Skipping sync infrastructure table: ${change.table}`);
-    return;
+    return "unknown";
   }
 
   const pushRule = getPushRule(change.table);
@@ -1273,13 +1292,13 @@ async function applyChange(
     console.warn(
       `[PUSH] Refusing DELETE for ${change.table} rowId=${change.rowId}`
     );
-    return;
+    return "unknown";
   }
 
   const table = getSchemaTables()[change.table];
   if (!table) {
     debug.log(`[PUSH] Unknown table: ${change.table}`);
-    return;
+    return "unknown";
   }
 
   const t = table;
@@ -1287,24 +1306,38 @@ async function applyChange(
     debug.log(
       `[PUSH] Table ${change.table} has no lastModifiedAt column, skipping`
     );
-    return;
+    return "unknown";
   }
 
   const upsertKeyCols = getConflictKeyColumns(change.table, t);
   const deleteKeyCols = getPrimaryKeyColumns(change.table, t);
   const data = preparePushData(change, pushRule, ctx);
+  const c = TABLE_REGISTRY[change.table]?.rowSync;
+  if (c) {
+    const owner = snakeToCamel(c.owner);
+    if (
+      (Object.hasOwn(change.data, owner) &&
+        change.data[owner] !== ctx.userId) ||
+      (!change.deleted && data[owner] !== ctx.userId)
+    )
+      throw new Error("Invalid upload owner");
+    rowKey(c, change.data, true);
+    delete data.oosyncRevision;
+    delete data.oosync_revision;
+  }
 
   debug.log(
     `[PUSH] Applying ${change.deleted ? "DELETE" : "UPSERT"} to ${change.table}, rowId: ${change.rowId}`
   );
 
   if (change.deleted) {
-    await applyDelete(
+    return applyDelete(
       tx,
       change.table,
       table,
       deleteKeyCols,
       upsertKeyCols,
+      ctx.userId,
       change
     );
   } else {
@@ -1316,6 +1349,7 @@ async function applyChange(
       change,
       pushRule
     );
+    return "upsertApplied";
   }
 }
 
@@ -1325,8 +1359,9 @@ async function applyDelete(
   table: DynamicPgTable,
   primaryKeyCols: { col: DrizzleColumn; prop: string }[],
   conflictKeyCols: { col: DrizzleColumn; prop: string }[],
+  user: string,
   change: SyncChange
-): Promise<void> {
+): Promise<WriteOutcome> {
   const changeData = change.data;
 
   const buildWhere = (cols: { col: DrizzleColumn; prop: string }[]) => {
@@ -1341,9 +1376,10 @@ async function applyDelete(
     return { whereConditions, missing };
   };
 
-  // Prefer primary key columns for deletes; fall back to conflict key columns.
+  // Only legacy tables may fall back to conflict keys.
+  const c = TABLE_REGISTRY[tableName]?.rowSync;
   let { whereConditions, missing } = buildWhere(primaryKeyCols);
-  if (missing.length > 0) {
+  if (!c && missing.length > 0) {
     const fallback = buildWhere(conflictKeyCols);
     if (fallback.missing.length === 0) {
       whereConditions = fallback.whereConditions;
@@ -1357,19 +1393,33 @@ async function applyDelete(
     );
   }
 
-  if (hasDeletedFlag(tableName)) {
-    // Soft delete: set deleted = true
-    await tx
-      .update(table)
-      .set({
-        [CORE_COL_DELETED]: true,
-        [CORE_COL_LAST_MODIFIED_AT]: change.lastModifiedAt,
-      })
-      .where(and(...whereConditions));
-  } else {
-    // Hard delete
-    await tx.delete(table).where(and(...whereConditions));
+  if (c) whereConditions.push(eq(table[snakeToCamel(c.owner)], user));
+  const soft = hasDeletedFlag(tableName);
+  const statement = soft
+    ? tx
+        .update(table)
+        .set({ deleted: true, lastModifiedAt: change.lastModifiedAt })
+        .where(and(...whereConditions))
+    : tx.delete(table).where(and(...whereConditions));
+  if (!c) {
+    await statement;
+    return "unknown";
   }
+  const applied = await statement.returning();
+  if (applied.length) return soft ? "softDeleteApplied" : "hardDeleteApplied";
+  // A zero-row delete fires no row trigger. Serialize this check with capture,
+  // including concurrent recreation. Check the complete PK across all owners.
+  await tx.execute(
+    pgSql`select 1 from ${pgSql.identifier(c.schema)}.sync_change_log where table_name=${tableName} for update`
+  );
+  const live = await tx
+    .select({ pk: primaryKeyCols[0].col })
+    .from(table)
+    .where(and(...buildWhere(primaryKeyCols).whereConditions))
+    .limit(1);
+  // The owner-filtered DELETE changed nothing. Confirm only the no-op
+  // when the target is absent globally. A foreign or recreated row blocks it.
+  return live.length ? "unknown" : "authorizedDeleteAlreadyAbsent";
 }
 
 /**
@@ -1378,13 +1428,20 @@ async function applyDelete(
 async function processPushChanges(
   tx: Transaction,
   ctx: SyncContext,
-  changes: IncomingSyncChange[]
+  changes: IncomingSyncChange[],
+  confirmed?: Record<string, boolean>
 ): Promise<void> {
   debug.log(`[PUSH] Processing ${changes.length} changes from client`);
   for (const change of changes) {
     try {
       // Preserve client write order and finish each row/savepoint before the next write.
-      await applyChange(tx, change, ctx); // NOSONAR: S9382 - writes may depend on preceding writes.
+      const outcome = await applyChange(tx, change, ctx); // NOSONAR: S9382 - writes may depend on preceding writes.
+      if (
+        confirmed &&
+        Object.hasOwn(confirmed, change.table) &&
+        outcome === "unknown"
+      )
+        confirmed[change.table] = false;
     } catch (e) {
       throw new Error(
         `[PUSH] Failed applying ${change.table} rowId=${change.rowId}: ${formatDbError(e)}`
@@ -1879,6 +1936,7 @@ async function processIncrementalSync(
 type SyncType = "INITIAL" | "INCREMENTAL";
 
 interface SyncTransactionResult {
+  rowSync?: RowSyncResponse;
   responseChanges: SyncChange[];
   nextCursor?: string;
   syncStartedAt?: string;
@@ -2191,7 +2249,25 @@ async function runSyncTransaction(params: {
 }): Promise<SyncTransactionResult> {
   const txStartedAt = Date.now();
   const authUserId = params.userId;
-  const pullTables = buildPullTables(params.payload.pullTables);
+  if (
+    Object.keys(params.payload.collectionsOverride ?? {}).some((k) =>
+      serverCollections.has(k)
+    )
+  )
+    throw new Error("Cannot override a server collection");
+  const rowSync = negotiate(params.payload, TABLE_REGISTRY, SYNCABLE_TABLES);
+  const pullTables = rowSync
+    ? new Set(
+        (params.payload.pullTables ?? SYNCABLE_TABLES).filter(
+          (t) => !TABLE_REGISTRY[t]?.rowSync
+        )
+      )
+    : buildPullTables(params.payload.pullTables);
+  for (const name of Object.keys(rowSync?.trackedPushConfirmed ?? {})) {
+    const c = TABLE_REGISTRY[name].rowSync;
+    if (!c || !(await verifyCapture(params.tx, c)))
+      throw new Error("Invalid capture for tracked upload");
+  }
   const requiredCollectionNames = getRequiredCollectionNames(pullTables);
   const collections = await loadCollectionsForSync({
     tx: params.tx,
@@ -2220,13 +2296,33 @@ async function runSyncTransaction(params: {
   };
 
   const pushStartedAt = Date.now();
-  await processPushChanges(params.tx, ctx, params.payload.changes);
+  await processPushChanges(
+    params.tx,
+    ctx,
+    params.payload.changes,
+    rowSync?.trackedPushConfirmed
+  );
   perfLogDuration(
     params.perfDebugEnabled,
     params.perfMinDurationMs,
     Date.now() - pushStartedAt,
     `sync.push changes=${params.payload.changes.length}`
   );
+
+  if (rowSync)
+    await readStreams(
+      {
+        tx: params.tx,
+        user: authUserId,
+        payload: params.payload,
+        registry: TABLE_REGISTRY,
+        secret: params.cursorSecret,
+        sign: signCursorPayload,
+        maxBytes: pageBytes,
+        normalize: rowToSyncChange,
+      },
+      rowSync
+    );
 
   // Reload collections after push so the pull phase sees any collection/ownership
   // changes written during the push (e.g. newly created rows in collection-backed tables).
@@ -2242,13 +2338,16 @@ async function runSyncTransaction(params: {
     requiredCollectionNames,
   });
 
-  const result = await processPullForSync(
-    params.tx,
-    params.payload,
-    ctx,
-    params.perfDebugEnabled,
-    params.perfMinDurationMs
-  );
+  const result: SyncTransactionResult =
+    rowSync && pullTables?.size === 0
+      ? { responseChanges: [] }
+      : await processPullForSync(
+          params.tx,
+          params.payload,
+          ctx,
+          params.perfDebugEnabled,
+          params.perfMinDurationMs
+        );
 
   if (params.diagnosticsEnabled) {
     if (result.diagnostics) {
@@ -2276,7 +2375,7 @@ async function runSyncTransaction(params: {
     `sync.transaction type=${params.syncType}`
   );
 
-  return result;
+  return { ...result, rowSync };
 }
 
 async function handleSync(params: {
@@ -2321,24 +2420,28 @@ async function handleSync(params: {
     `[SYNC] Request: lastSyncAt=${params.payload.lastSyncAt ?? "null"}, changes=${params.payload.changes.length}`
   );
 
-  await params.db.transaction(async (tx) => {
-    const result = await runSyncTransaction({
-      tx,
-      payload: params.payload,
-      userId: params.userId,
-      now,
-      cursorSecret: params.cursorSecret,
-      initialCursor,
-      diagnosticsEnabled: params.diagnosticsEnabled,
-      perfDebugEnabled: params.perfDebugEnabled,
-      perfMinDurationMs: params.perfMinDurationMs,
-      syncType,
-      diag,
-    });
-    responseChanges = result.responseChanges;
-    nextCursor = result.nextCursor;
-    syncStartedAt = result.syncStartedAt;
-  });
+  const rowSync = await params.db.transaction(
+    async (tx) => {
+      const result = await runSyncTransaction({
+        tx,
+        payload: params.payload,
+        userId: params.userId,
+        now,
+        cursorSecret: params.cursorSecret,
+        initialCursor,
+        diagnosticsEnabled: params.diagnosticsEnabled,
+        perfDebugEnabled: params.perfDebugEnabled,
+        perfMinDurationMs: params.perfMinDurationMs,
+        syncType,
+        diag,
+      });
+      responseChanges = result.responseChanges;
+      nextCursor = result.nextCursor;
+      syncStartedAt = result.syncStartedAt;
+      return result.rowSync;
+    },
+    params.payload.rowSync ? { isolationLevel: "read committed" } : undefined
+  );
 
   debug.log(
     `[SYNC] === Completed ${syncType} sync: returning ${responseChanges.length} changes, syncedAt=${now} ===`
@@ -2356,6 +2459,7 @@ async function handleSync(params: {
 
   return {
     changes: responseChanges,
+    rowSync,
     syncedAt: now,
     nextCursor,
     syncStartedAt,

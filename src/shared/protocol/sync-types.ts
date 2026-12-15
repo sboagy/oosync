@@ -28,6 +28,7 @@ export interface SyncRequestOverrides {
 }
 
 export interface SyncRequest<TTableName extends string = string> {
+  rowSync?: RowSyncRequest;
   changes: Array<SyncChange<TTableName>>;
   lastSyncAt?: string; // ISO timestamp of last successful sync
   schemaVersion: number;
@@ -73,6 +74,7 @@ export interface SyncRequest<TTableName extends string = string> {
 
 export interface SyncResponse<TTableName extends string = string> {
   changes: Array<SyncChange<TTableName>>;
+  rowSync?: RowSyncResponse;
   syncedAt: string; // ISO timestamp of this sync
   error?: string;
   /**
@@ -93,4 +95,53 @@ export interface SyncResponse<TTableName extends string = string> {
    * Client should use this as its first `lastSyncAt` once pagination is complete.
    */
   syncStartedAt?: string;
+}
+
+export type RowKey = Record<string, string | number>;
+export interface Checkpoint {
+  historyId: string;
+  after: string;
+}
+export interface RowRead {
+  checkpoint?: Checkpoint;
+  force?: boolean;
+  cursor?: string;
+}
+export interface RowSyncRequest {
+  version: 2;
+  tables: Record<string, RowRead>;
+  uploadTables: string[];
+}
+export interface RevisionChange extends SyncChange {
+  revision?: string;
+}
+export interface RowPage {
+  table: string;
+  user: string;
+  start: string;
+  historyId: string;
+  upper: string;
+  removal: string;
+  kind: "snapshot" | "delta" | "unchanged" | "fullScanRequired";
+  changes: RevisionChange[];
+  ids?: (string | number | (string | number)[])[];
+  complete: boolean;
+  previous?: string;
+  cursor?: string;
+}
+export interface RowSyncResponse {
+  version: 2;
+  trackedPushConfirmed: Record<string, boolean>;
+  tables: Record<
+    string,
+    | RowPage
+    | {
+        error:
+          | "capture_invalid"
+          | "reconcile_required"
+          | "invalid_cursor"
+          | "oversize"
+          | "unconfirmed_push";
+      }
+  >;
 }

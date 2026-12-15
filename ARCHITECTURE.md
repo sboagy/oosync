@@ -10,6 +10,31 @@ oosync is a schema-agnostic offline sync toolkit. It has three major responsibil
 
 The repository is intentionally consumer-agnostic. Application-specific behavior belongs in generator inputs, configuration, or consumer wiring, not in oosync runtime code.
 
+## Synchronization design philosophy and complexity constraints
+
+We build good-enough offline sync without a separate arbitration service. Simplicity, comprehensibility and maintainability are architectural requirements. Keep the guarantees proportionate to the application.
+
+**Required behavior**
+
+- Ordinary offline edits survive restarts. Preserve unsent work during downloads, cleanup and upgrades.
+- Once connectivity returns and conflicting writes settle, eligible devices must eventually receive the current authorized state, including physical deletions, for tables configured for complete replication.
+- Enforce ownership and authorization. An incomplete download cannot establish that a local row should be deleted.
+- Ordinary workflows must keep making progress. A blocked record must not indefinitely prevent unrelated work from syncing.
+
+**Accepted limitations**
+
+- Concurrent offline edits can overwrite each other. A delayed upload can recreate a deleted record.
+- Devices may miss intermediate versions. We do not promise exactly-once delivery, a complete audit trail or distributed conflict resolution.
+- Exceptional recovery may require an explicitly authorized local reset after preserving unsent work and verifying the server copy.
+
+**Rule for implementers and reviewers**
+
+Before adding state, bookkeeping, a protocol mode or a recovery mechanism, describe the concrete failure, its realistic likelihood and impact, and which required behavior it violates. Explain why existing mechanisms or a documented limitation are insufficient. Compare the simplest correction with the ongoing cost of the added code, interactions, tests and rollout steps.
+
+A review finding can be valid and still warrant no code change. Document rare, low-consequence limitations and the recovery procedure where needed. Keep oosync generic through configuration and clear ownership boundaries. Avoid abstractions for hypothetical consumers. Obtain developer approval before expanding the architecture or its guarantees.
+
+See [incremental delivery](#incremental-delivery) for the current implementation.
+
 ## Repo Topology
 
 - `src/codegen-schema.ts`
@@ -129,10 +154,10 @@ Runtime flow is how data moves after a user changes local state:
 2. Local triggers or queue logic append changes to the outbox.
 3. `SyncService` and `SyncEngine` package pending changes and request remote updates.
 4. The worker authenticates the request, applies push logic to Postgres, evaluates pull rules, and returns normalized changes.
-5. The sync runtime applies remote changes back into local SQLite while suppressing local-trigger feedback loops. For rows with sync timestamps, updates and deletes compare modification times within the SQLite write so an older response cannot overwrite a newer local edit. Equal timestamps allow server normalization; tables without timestamps retain unconditional application.
-6. The consumer continues to read local SQLite; it does not switch to direct remote reads after sync.
+5. SQLite applies downloads with local capture disabled. The timestamp path compares modification times inside the write. Equal timestamps allow server normalization. [Complete owner replicas](#incremental-delivery) use server revisions, complete key comparisons and pending local edits to decide what to apply.
+6. The consumer continues to read from local SQLite after sync.
 
-Default conflict handling is last-write-wins unless the consumer layers additional conflict behavior above the shared protocol.
+The browser suppresses capture, writes a batch and restores capture synchronously. When a custom runtime returns promises from its trigger hooks, the timestamp path waits for suppression before writing and for restoration before outbox backfill. That runtime must keep user edits out of the suppression interval. Backfill uses Web Crypto for queue IDs.
 
 Worker upserts first use the configured unique key in a savepoint. PostgreSQL
 therefore determines conflicts using actual defaults, trigger effects, and the
@@ -335,3 +360,26 @@ When changing this repository, first decide which layer owns the work:
 - Worker-side push/pull behavior issue: start with `worker/src/**`.
 
 Do not solve consumer-specific problems by hard-coding consumer logic into oosync. The durable architecture is: schema and config as inputs, generated artifacts as contract, local SQLite as the consumer runtime source of truth, and oosync as the generic sync engine and worker implementation.
+
+## Incremental delivery
+
+Postgres orders accepted writes. The [design constraints](#synchronization-design-philosophy-and-complexity-constraints) define what delivery guarantees and which conflicts can remain unresolved.
+
+```
+local edit → SQLite sync_push_queue → authenticated Worker → Postgres row
+                                                          ↓ trigger
+local rows + oosync_checkpoints ← validated pages ← sync_change_log
+```
+
+The [setup example](README.md#opting-into-incremental-delivery) uses the existing timestamp log. Each enabled table has one log row across all owners. Updating it in the data transaction serializes writers. A rollback unwinds both. The table-wide counter exposes activity across users and creates contention. Contents and IDs remain owner-filtered. The migration restricts direct table grants on the log to protect counters and retains compatibility timestamp writes. Check effective role privileges and the legacy trigger's behavior in the consuming deployment. Catalog inspection alone cannot prove arbitrary trigger code.
+
+- **Late edit.** A device saved 40. An offline edit from yesterday arrives today. An accepted write advances the log to 41 even if the business timestamp stays in the past. A revision table stamps the live row with 41. A snapshot table simply becomes eligible for a new full comparison.
+- **Removal.** A delete or change to an owner or primary key sets the revision table's `last_removal_revision`. A device behind that number receives the complete authorized key set with the first delta page. Only keys absent from that set may disappear. A complete snapshot supplies its own set, including the empty set. An empty ordinary delta grants no deletion authority.
+- **Paging.** Negotiated `rowSync.version = 2` excludes enabled tables from legacy reads. Under READ COMMITTED one statement reads the header, owner rows and optional IDs. The first page fixes the upper bound T. Signed keyset cursors bind the owner, relation, starting position, history, mode, T and sort tuple. Deltas order by revision and typed PK with `after < revision <= T`. A superseded unread row may move beyond T and returns on a later sync. Snapshot scans order by PK and may include newer values. A terminal empty page still finishes at T. This is eventual convergence across pages.
+- **Bounds.** The Worker shrinks the first page while keeping the entire ID list. An ID list that cannot accompany even the smallest usable page produces `fullScanRequired`. Discard that comparison and read a new complete snapshot without resending writes. A single oversized row or staging over 64 MiB per stream fails closed. The client validates scope, history, typed keys, ordering, completeness and membership before comparing.
+- **Writes.** Both generations require complete identities and enforce stored and incoming ownership. A configured natural conflict target can replace an old PK with an unused one when constraints permit. The Worker validates the exact upload table declaration and publishes `trackedPushConfirmed` only after commit. An applied upsert, applied authorized delete or verified absent delete counts. A zero-row owner-filtered delete requires a second check under the log lock using the complete primary key across owners. A surviving foreign or concurrently recreated row prevents confirmation. This difference can reveal that a guessed key is occupied. Use unguessable keys where that matters. One ambiguous operation holds the table.
+- **Local upload order.** SQLite queue entries refer to the current payload. Among pending entries for the same table and typed key, send the last enqueued operation in SQLite insertion order. A delete can supersede a pending insert and a later recreation can supersede a delete. Keep all represented IDs until confirmation. Remove only those frozen IDs, independently of later page failures. Failed and in-progress entries stay protected. Rejected upload recovery remains separate. A lost response or an acknowledged upload followed by a failed local save and a closed tab can cause a resend that overwrites a newer server edit.
+- **Apply.** The engine stages complete comparisons. SQLite checks all unresolved queue states, including failed edits and pending deletes. A synchronous savepoint per FK group suppresses outbound triggers, removes obsolete child keys before parents, writes parents before children and saves eligible checkpoints with the rows. Clean tracked copies take server state independent of edit timestamps. A dirty key holds new progress for its table while independent changes can apply. An unchanged table has no new progress to hold. Once all legacy pages have applied and the image has persisted, their watermark advances independently of tracked holds and tracked errors. Scoped calls cannot advance it. In mixed databases a suppressed update or delete that hits a pending legacy row leaves the local edit queued. A guard on a different table during a cascade still fails the apply. Dependency conflicts roll back the affected group. The next ordinary sync retries from durable progress. Realtime is optional.
+- **Recovery.** `oosync_checkpoints` lives only in SQLite. It stores the user, table, contract, history UUID and decimal revision. The browser persists the database image together. A failed save must be retried. A changed history, ahead checkpoint, changed contract, unresolved prototype state or unverified local absence requires reconciliation. A manual full download retains the checkpoint and cannot repair incompatible history or an unverified replica. Preserve and verify local-only work across all tables before rebuilding the local database. A bad checkpoint blocks its FK group. Unresolved prototype state or a tracked backup awaiting reconciliation can block the entire cycle. Truncate rotates history. Restore under maintenance with new histories and normal triggers, even if counters happen to match. Stop comparisons before rollback and re-baseline after a capture gap.
+
+A scoped `forceFullSyncDown({tables})` intersects caller restrictions and omits the legacy cutoff. It leaves global progress untouched. An explicit empty list permits uploads only. Optional `parentRecovery` identifies a snapshot's filtered parent and allowed legacy tables. The engine can make one write-free parent read and recheck current children. A confirmed miss suppresses repeat lookups for the same missing set until resolution, a new session or a manual full refresh. Consumers own the visibility rule and preservation of the complete local replica.

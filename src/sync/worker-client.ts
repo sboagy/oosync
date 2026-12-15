@@ -1,12 +1,19 @@
+/**
+ * Send authenticated sync requests and check the Worker's replies.
+ * Handle HTTP failures and diagnostics here. Check the negotiated table and
+ * upload sets before the engine trusts a response or follows a page cursor.
+ */
+
 import type {
+  RowSyncRequest,
   SyncChange,
   SyncRequest,
   SyncRequestOverrides,
   SyncResponse,
 } from "@oosync/shared/protocol";
 
-const WORKER_URL = import.meta.env.VITE_WORKER_URL || "http://localhost:8787";
-const SYNC_DIAGNOSTICS = import.meta.env.VITE_SYNC_DIAGNOSTICS === "true";
+const WORKER_URL = import.meta.env?.VITE_WORKER_URL || "http://localhost:8787";
+const SYNC_DIAGNOSTICS = import.meta.env?.VITE_SYNC_DIAGNOSTICS === "true";
 const DEFAULT_INITIAL_PAGE_COUNT = 16;
 const DIAGNOSTICS_STORAGE_KEY = "oosync:sync-diagnostics";
 const CONSUMER_DIAGNOSTICS_STORAGE_KEYS = [
@@ -89,6 +96,7 @@ export class WorkerClient {
       syncStartedAt?: string;
       pageSize?: number;
       initialPageCount?: number;
+      rowSync?: RowSyncRequest;
       overrides?: SyncRequestOverrides | null;
     }
   ): Promise<SyncResponse> {
@@ -99,6 +107,7 @@ export class WorkerClient {
     const diagnosticsEnabled = isRuntimeDiagnosticsEnabled();
     const payload: SyncRequest = {
       changes,
+      rowSync: options?.rowSync,
       lastSyncAt,
       schemaVersion: 1,
       pullCursor: options?.pullCursor,
@@ -130,6 +139,7 @@ export class WorkerClient {
       throw new Error("Sync failed: invalid worker response");
     }
 
+    validateEnvelope(payload.rowSync, json.rowSync);
     if (diagnosticsEnabled) {
       const total = Array.isArray(json.changes) ? json.changes.length : 0;
       console.log(`[WorkerClientDiag] response totalChanges=${total}`);
@@ -141,5 +151,32 @@ export class WorkerClient {
     }
 
     return json;
+  }
+}
+
+function exactKeys(value: unknown, expected: string[]) {
+  return (
+    value &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === expected.length &&
+    expected.every((k) => Object.hasOwn(value, k))
+  );
+}
+export function validateEnvelope(
+  request: SyncRequest["rowSync"],
+  result: SyncResponse["rowSync"]
+) {
+  if (!request && result === undefined) return;
+  if (
+    !request ||
+    result?.version !== 2 ||
+    !exactKeys(result.tables, Object.keys(request.tables)) ||
+    !exactKeys(result.trackedPushConfirmed, request.uploadTables) ||
+    Object.values(result.trackedPushConfirmed).some(
+      (v) => typeof v !== "boolean"
+    )
+  ) {
+    throw new Error("Invalid row sync response or confirmation");
   }
 }

@@ -25,6 +25,7 @@ import type {
 type KeyColumn = { col: AnyPgColumn; prop: string };
 
 interface UpsertOptions {
+  owner?: KeyColumn;
   /**
    * Properties to omit from the UPDATE set (still inserted on first write).
    * This is critical when upserting on a non-PK unique key.
@@ -118,6 +119,7 @@ export async function applyUpsert(
   }
 
   const write = {
+    owner: opts?.owner,
     table,
     conflictKeyCols,
     protectedKeyCols,
@@ -177,7 +179,9 @@ async function writeUpsert(
     primaryKeyCols,
     data,
     setData,
+    owner,
   }: {
+    owner?: KeyColumn;
     table: DynamicPgTable;
     conflictKeyCols: KeyColumn[];
     protectedKeyCols: KeyColumn[];
@@ -190,18 +194,16 @@ async function writeUpsert(
   // Lock a known upload identity before either conflict path. Otherwise a
   // changed natural key could update a different row without ever hitting the
   // primary-key fallback. Keep the snapshot for detecting UPDATE-trigger edits.
+  const identity = primaryKeyCols.map(({ col, prop }) => eq(col, data[prop]));
+  const selected = [...primaryKeyCols, ...protectedKeyCols];
+  if (owner) selected.push(owner);
   const [existing] = await transaction
-    .select(
-      Object.fromEntries(
-        [...primaryKeyCols, ...protectedKeyCols].map(({ prop, col }) => [
-          prop,
-          col,
-        ])
-      )
-    )
+    .select(Object.fromEntries(selected.map(({ prop, col }) => [prop, col])))
     .from(table)
-    .where(and(...primaryKeyCols.map(({ col, prop }) => eq(col, data[prop]))))
+    .where(and(...identity))
     .for("update");
+  if (owner && existing && existing[owner.prop] !== data[owner.prop])
+    throw new Error("Owner mismatch");
   const unchangedStoredKey = existing
     ? and(
         ...protectedKeyCols.map(({ col, prop }) =>
@@ -218,7 +220,7 @@ async function writeUpsert(
   );
   const matchingNaturalKey = usePrimaryKey
     ? and(
-        ...primaryKeyCols.map(({ col, prop }) => eq(col, data[prop])),
+        ...identity,
         ...protectedKeyCols.map(({ col }) =>
           sql.join([
             col,
@@ -234,33 +236,27 @@ async function writeUpsert(
     .onConflictDoUpdate({
       target: targetCols,
       set: setData,
-      setWhere: matchingNaturalKey,
+      setWhere: owner
+        ? and(matchingNaturalKey, eq(owner.col, data[owner.prop]))
+        : matchingNaturalKey,
     })
     .returning({
       storedKeyMatches: unchangedStoredKey ?? sql.raw("true"),
-      identityMatches:
-        usePrimaryKey || existing !== undefined
-          ? (and(
-              ...primaryKeyCols.map(({ col, prop }) => eq(col, data[prop]))
-            ) ?? sql.raw("false"))
-          : sql.raw("true"),
+      ownerMatches: owner ? eq(owner.col, data[owner.prop]) : sql.raw("true"),
+      identityMatches: and(...identity) ?? sql.raw("false"),
     });
-  if (rows.length === 0) {
-    const guardColumns = usePrimaryKey
-      ? protectedKeyCols.map(({ col }) => col.name).join(",")
-      : "none";
-    const explanation = usePrimaryKey
-      ? "Protected natural-key changes or identity reassignment are not supported. " +
-        "Check for a changed protected key or identity and BEFORE INSERT/UPDATE triggers; " +
-        "the empty result does not identify which skipped the write."
-      : "Check BEFORE INSERT/UPDATE triggers for a skipped write.";
-    throw new Error(
-      `Upsert returned no row: table=${getTableName(table)}; ` +
-        `conflictTarget=(${targetCols.map((col) => col.name).join(",")}); ` +
-        `primaryKeyFallback=${usePrimaryKey}; protectedKeyGuard=(${guardColumns}). ` +
-        explanation
+  if (rows.length === 0)
+    throw skippedUpsertError(
+      table,
+      targetCols,
+      protectedKeyCols,
+      usePrimaryKey
     );
-  }
+  if (
+    owner &&
+    (rows[0].ownerMatches !== true || rows[0].identityMatches !== true)
+  )
+    throw new Error("Owner changed during write");
   if (usePrimaryKey && rows[0].identityMatches !== true) {
     throw new Error(
       `Upsert identity changed during fallback: table=${getTableName(table)}; ` +
@@ -277,6 +273,28 @@ async function writeUpsert(
         "The returned identity or natural key changed; the write was rolled back."
     );
   }
+}
+
+function skippedUpsertError(
+  table: DynamicPgTable,
+  targetCols: AnyPgColumn[],
+  protectedKeyCols: KeyColumn[],
+  usePrimaryKey: boolean
+) {
+  const guardColumns = usePrimaryKey
+    ? protectedKeyCols.map(({ col }) => col.name).join(",")
+    : "none";
+  const explanation = usePrimaryKey
+    ? "Protected natural-key changes or identity reassignment are not supported. " +
+      "Check for a changed protected key or identity and BEFORE INSERT/UPDATE triggers; " +
+      "the empty result does not identify which skipped the write."
+    : "Check BEFORE INSERT/UPDATE triggers for a skipped write.";
+  return new Error(
+    `Upsert returned no row: table=${getTableName(table)}; ` +
+      `conflictTarget=(${targetCols.map((col) => col.name).join(",")}); ` +
+      `primaryKeyFallback=${usePrimaryKey}; protectedKeyGuard=(${guardColumns}). ` +
+      explanation
+  );
 }
 
 async function requirePrimaryKeyConflict(

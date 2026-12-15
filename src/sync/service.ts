@@ -1,14 +1,7 @@
 /**
- * Sync Service
- *
- * Handles background synchronization between local SQLite and Supabase.
- * Implements:
- * - Push: Upload local changes to Supabase (via SyncEngine)
- * - Pull: Download remote changes from Supabase (via SyncEngine)
- * - Realtime: Live sync via Supabase Realtime subscriptions
- * - Conflict resolution: Last-write-wins with user override option
- *
- * @module lib/sync/service
+ * Schedule sync and notify callers when local data changes.
+ * Timers, realtime events and manual requests share a lock around SyncEngine.
+ * Full and scoped downloads have different rules for advancing global progress.
  */
 
 import type { SyncRequestOverrides } from "@oosync/shared/protocol";
@@ -33,6 +26,12 @@ export class SyncInProgressError extends Error {
  * Sync result (compatible with SyncEngine)
  */
 export interface SyncResult {
+  scoped?: boolean;
+  rowSync?: {
+    held: string[];
+    legacyComplete?: boolean;
+    incompleteBaseline?: boolean;
+  };
   success: boolean;
   itemsSynced: number;
   itemsFailed: number;
@@ -60,11 +59,27 @@ export interface SyncServiceConfig {
   /** When true, never push local changes; pull-only sync. */
   pullOnly?: boolean;
   /** Optional per-sync overrides for pull behavior. */
+  parentRecovery?: import("./parent-recovery").ParentScope;
   requestOverridesProvider?: () => Promise<SyncRequestOverrides | null>;
   onSyncComplete?: (result: SyncResult) => void;
   onRealtimeConnected?: () => void;
   onRealtimeDisconnected?: () => void;
   onRealtimeError?: (error: Error) => void;
+}
+
+function hasUploads(stats: { pending: number; inProgress: number }) {
+  return stats.pending > 0 || stats.inProgress > 0;
+}
+
+function requireUploadSuccess(result: SyncResult) {
+  if (!result.success)
+    throw new Error(
+      result.errors[0] ?? "Pending local changes could not be uploaded"
+    );
+}
+
+function canStartPeriodicSync(result: SyncResult) {
+  return result.success || result.rowSync?.legacyComplete;
 }
 
 /**
@@ -134,6 +149,7 @@ export class SyncService {
         maxRetries: 3,
         timeoutMs: 30000,
         pullOnly: config.pullOnly,
+        parentRecovery: config.parentRecovery,
         requestOverridesProvider: config.requestOverridesProvider,
       }
     );
@@ -167,8 +183,25 @@ export class SyncService {
    * Force a full syncDown by clearing incremental watermark first.
    * Useful for manual refresh from UI (e.g. DB menu command).
    */
-  public async forceFullSyncDown(): Promise<SyncResult> {
+  public async forceFullSyncDown(options?: {
+    tables?: string[];
+  }): Promise<SyncResult> {
     this.assertAlive();
+    if (this.isSyncing) throw new SyncInProgressError();
+    if (options?.tables) {
+      const finish = this.beginSync();
+      try {
+        const result = await this.syncEngine.syncWithWorker({
+          force: true,
+          tables: options.tables,
+          pullOnly: this.config.pullOnly,
+        });
+        this.config.onSyncComplete?.(result);
+        return result;
+      } finally {
+        finish();
+      }
+    }
     // Clear incremental timestamp so syncDown treats this as cold start.
     this.syncEngine.clearLastSyncTimestamp();
     return await this.syncDown();
@@ -271,6 +304,7 @@ export class SyncService {
    * Push local changes to Supabase only (using trigger-based outbox)
    */
   public async syncUp(options?: {
+    tables?: string[];
     allowDeletes?: boolean;
   }): Promise<SyncResult> {
     this.assertAlive();
@@ -320,13 +354,7 @@ export class SyncService {
     }
   }
 
-  /**
-   * Pull remote changes from Supabase only
-   *
-   * CRITICAL: Before pulling remote changes, we must upload any pending local changes
-   * to avoid losing user data. If syncUp fails, we still proceed with syncDown to ensure
-   * the user gets the latest remote data.
-   */
+  /** Upload pending edits first. A failed upload blocks the download. */
   public async syncDown(): Promise<SyncResult> {
     this.assertAlive();
     if (this.isSyncing) {
@@ -345,18 +373,17 @@ export class SyncService {
       // 4. Row reappears in local DB (zombie record)
       if (!pullOnly) {
         const stats = await this.syncEngine.getOutboxStats();
-        if (stats.pending > 0 || stats.inProgress > 0) {
+        if (hasUploads(stats)) {
           console.log(
             `[SyncService] ⚠️  BLOCKING syncDown: ${stats.pending} pending changes must upload first`
           );
           try {
             const uploadResult = await this.syncEngine.syncUpFromOutbox();
-            if (!uploadResult.success) {
-              throw new Error(
-                uploadResult.errors[0] ??
-                  "Pending local changes could not be uploaded"
-              );
+            if (uploadResult.rowSync) {
+              this.config.onSyncComplete?.(uploadResult);
+              return uploadResult;
             }
+            requireUploadSuccess(uploadResult);
             console.log(
               "[SyncService] ✅ Pending changes uploaded - safe to syncDown"
             );
@@ -380,7 +407,7 @@ export class SyncService {
       // Relying solely on `beforeunload`/interval persistence is unreliable because
       // async work may be aborted during navigation.
       try {
-        await getSyncRuntime().persistDb?.();
+        if (!result.rowSync) await getSyncRuntime().persistDb?.();
       } catch (error) {
         console.warn(
           "[SyncService] Failed to persist DB after syncDown:",
@@ -416,18 +443,19 @@ export class SyncService {
     try {
       if (!this.config.pullOnly) {
         const stats = await this.syncEngine.getOutboxStats();
-        if (stats.pending > 0 || stats.inProgress > 0) {
+        if (hasUploads(stats)) {
           console.log(
             `[SyncService] ⚠️  BLOCKING scoped syncDown: ${stats.pending} pending changes must upload first`
           );
           try {
-            const uploadResult = await this.syncEngine.syncUpFromOutbox();
-            if (!uploadResult.success) {
-              throw new Error(
-                uploadResult.errors[0] ??
-                  "Pending local changes could not be uploaded"
-              );
+            const uploadResult = await this.syncEngine.syncUpFromOutbox({
+              tables,
+            });
+            if (uploadResult.rowSync) {
+              this.config.onSyncComplete?.(uploadResult);
+              return uploadResult;
             }
+            requireUploadSuccess(uploadResult);
             console.log(
               "[SyncService] ✅ Pending changes uploaded - scoped syncDown safe"
             );
@@ -445,7 +473,7 @@ export class SyncService {
       const result = await this.syncEngine.syncDownTables(tables);
 
       try {
-        await getSyncRuntime().persistDb?.();
+        if (!result.rowSync) await getSyncRuntime().persistDb?.();
       } catch (error) {
         console.warn(
           "[SyncService] Failed to persist DB after scoped syncDown:",
@@ -621,7 +649,7 @@ export class SyncService {
             // Check if there are pending changes before syncing (using outbox)
             const stats = await this.syncEngine.getOutboxStats();
             if (signal.aborted) return;
-            const hasPendingChanges = stats.pending > 0 || stats.inProgress > 0;
+            const hasPendingChanges = hasUploads(stats);
 
             if (hasPendingChanges) {
               // Skip sync if offline (browser reports no connectivity)
@@ -758,7 +786,9 @@ export class SyncService {
               `[SyncService] Running initial syncDown (attempt ${attempt}/${maxAttempts})...`
             );
             const result = await this.syncDown();
-            if (!result.success) {
+            // A blocked tracked stream reports an error, but regular timers
+            // must keep the other streams moving and retry the held work.
+            if (!canStartPeriodicSync(result)) {
               throw new Error(
                 result.errors[0] ??
                   "Initial syncDown returned an unsuccessful result"

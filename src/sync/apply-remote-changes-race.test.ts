@@ -1,3 +1,5 @@
+/** Exercise timestamp races, natural-key fallback and trigger ordering against real SQLite. */
+
 import { drizzle } from "drizzle-orm/sql-js";
 import { sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -105,6 +107,62 @@ describe("remote changes racing with local edits", () => {
       })
       .run();
   }
+
+  it("waits for async trigger hooks before writes and backfill", async () => {
+    const order: string[] = [];
+    setSyncRuntime({
+      ...getSyncRuntime(),
+      suppressSyncTriggers: async () => {
+        await Promise.resolve();
+        expect(raw.exec("SELECT 1 FROM item")[0].values).toHaveLength(0);
+        order.push("suppressed");
+      },
+      enableSyncTriggers: async () => {
+        expect(raw.exec("SELECT 1 FROM item")[0].values).toHaveLength(1);
+        await Promise.resolve();
+        order.push("restored");
+      },
+    });
+    await applyRemoteChangesToLocalDb({
+      localDb: db,
+      changes: [response()],
+      onTriggersRestored: async () => {
+        order.push("backfill");
+      },
+    });
+    expect(order).toEqual(["suppressed", "restored", "backfill"]);
+  });
+
+  it("restores capture without applying a row after async suppression fails", async () => {
+    const restore = vi.fn();
+    setSyncRuntime({
+      ...getSyncRuntime(),
+      suppressSyncTriggers: async () => {
+        throw new Error("capture unavailable");
+      },
+      enableSyncTriggers: restore,
+    });
+    await expect(
+      applyRemoteChangesToLocalDb({ localDb: db, changes: [response()] })
+    ).rejects.toThrow("capture unavailable");
+    expect(restore).toHaveBeenCalledOnce();
+    expect(raw.exec("SELECT 1 FROM item")[0].values).toHaveLength(0);
+  });
+
+  it("keeps synchronous writes and trigger restoration in the same turn", async () => {
+    const order: string[] = [];
+    setSyncRuntime({
+      ...getSyncRuntime(),
+      suppressSyncTriggers: () => {
+        queueMicrotask(() => order.push("next turn"));
+      },
+      enableSyncTriggers: () => {
+        order.push("restored");
+      },
+    });
+    await applyRemoteChangesToLocalDb({ localDb: db, changes: [response()] });
+    expect(order).toEqual(["restored", "next turn"]);
+  });
 
   it("preserves an edit made after the uploaded row was captured", async () => {
     const delayedResponse = response();

@@ -1,3 +1,5 @@
+/** Verify local upload selection, queue status changes, cleanup and row lookup. */
+
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -254,7 +256,7 @@ describe("outbox utilities", () => {
   describe("getOutboxStats", () => {
     it("normalizes aggregate row values to numbers", async () => {
       const db = {
-        all: async () => [
+        all: () => [
           {
             pending: "2",
             in_progress: 1,
@@ -326,7 +328,7 @@ describe("outbox utilities", () => {
 
       let insertedRows: unknown;
       const db = {
-        all: async () => {
+        all: () => {
           return [{ id: "entity-1" }];
         },
         select: () => ({
@@ -383,6 +385,17 @@ describe("outbox utilities", () => {
   });
 
   describe("fetchLocalRowByPrimaryKey", () => {
+    it("keeps JSON-looking scalar text keys intact", async () => {
+      configureBackfillRuntime();
+      const row = { id: '{"key":1}' };
+      const db = {
+        select: () => ({ from: () => [row] }),
+      } as unknown as SqliteDatabase;
+      expect(
+        await fetchLocalRowByPrimaryKey(db, "entity_table", row.id)
+      ).toEqual(row);
+    });
+
     it("throws for unknown table before DB lookup", async () => {
       const db = {} as unknown as SqliteDatabase;
 
