@@ -4,6 +4,16 @@ Scope: repository-wide instructions for the oosync codebase.
 
 Global execution guardrails live in `.github/copilot-instructions.md`. `ARCHITECTURE.md` is the top-level cross-cutting architecture guide for this repository and should be read before making changes that affect codegen, runtime boundaries, public exports, or worker behavior.
 
+## File descriptions across the Rhizome ecosystem
+
+When creating or changing a file, check that a reviewer can tell its purpose from the top. Add a concise description if missing and correct stale descriptions. For larger files, name the main parts and explain how they work together. Include tests, scripts and generated code.
+
+Use the file's native comment syntax before imports, keeping shebangs, required directives and generated warnings in place. A clear title and introduction suffice for documentation. For formats without comments, such as strict JSON, use the surrounding documentation. Put generated descriptions in the generator template and verify the regenerated output. Never hand-edit generated files.
+
+## Synchronization complexity
+
+Before proposing, implementing or reviewing sync changes, read and apply the [synchronization design philosophy and complexity constraints](ARCHITECTURE.md#synchronization-design-philosophy-and-complexity-constraints). Identify the required behavior at risk. A documented limitation can resolve a finding. Seek developer approval before expanding the sync architecture or its guarantees.
+
 ## Instruction Hierarchy
 
 Root (this file) -> `src/AGENTS.md` (generator, shared contract, runtime, sync engine) -> `worker/AGENTS.md` (generic worker runtime).

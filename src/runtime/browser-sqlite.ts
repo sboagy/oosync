@@ -1,3 +1,9 @@
+/**
+ * Manage a browser's working SQLite database and its persisted image.
+ * The client opens, upgrades and saves the database, preserving pending uploads
+ * across rebuilds. The runtime adapter exposes that client to the sync engine.
+ */
+
 import { drizzle } from "drizzle-orm/sql-js";
 import type {
   IOutboxBackup,
@@ -8,6 +14,7 @@ import type {
   SyncSchemaDescription,
 } from "../sync/runtime-context";
 import type { ILogger } from "./platform/types";
+
 import {
   createSqliteWasmDatabase,
   type ISqliteWasmDebugInfo,
@@ -154,9 +161,44 @@ interface ITableTriggerConfig {
 
 type SqlValue = string | number | null | Uint8Array;
 
+function isDbInitAbortedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    message.includes("Database initialization aborted") ||
+    message.includes("clearDb() was called during initialization")
+  );
+}
+
+function isTransientDbInitError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    message.includes("Failed to fetch") ||
+    message.includes("NetworkError") ||
+    message.includes("ERR_INTERNET_DISCONNECTED") ||
+    message.includes("The network connection was lost") ||
+    message.includes("Load failed") ||
+    message.includes("callback is no longer runnable")
+  );
+}
+
+function assertEmptyBackup(backupBytes: Uint8Array) {
+  const backup: unknown = decodeJsonFromBytes(backupBytes);
+  if (
+    typeof backup !== "object" ||
+    backup === null ||
+    !("version" in backup) ||
+    backup.version !== 1 ||
+    !("items" in backup) ||
+    !Array.isArray(backup.items) ||
+    backup.items.length > 0
+  ) {
+    throw new BrowserSqliteMigrationBlockedError("backup");
+  }
+}
+
 function getWindowRecord(): Record<string, unknown> | null {
-  if (typeof window === "undefined") return null;
-  return window as unknown as Record<string, unknown>;
+  if (globalThis.window === undefined) return null;
+  return globalThis.window as unknown as Record<string, unknown>;
 }
 
 function hasWindowValue(name: string | undefined): boolean {
@@ -206,8 +248,8 @@ function getSchemaVersionStorageKey(
 }
 
 function getWindowSearchParams(): URLSearchParams | null {
-  if (typeof window === "undefined") return null;
-  return new URLSearchParams(window.location.search);
+  if (globalThis.window === undefined) return null;
+  return new URLSearchParams(globalThis.window.location.search);
 }
 
 function matchesForceResetParam(
@@ -216,7 +258,7 @@ function matchesForceResetParam(
 ): boolean {
   const value = searchParams.get(param.key);
   if (value === null) return false;
-  if (typeof param.value === "undefined") return true;
+  if (param.value === undefined) return true;
   return value === param.value;
 }
 
@@ -226,7 +268,7 @@ function needsMigration(params: {
   forceResetQueryParams: IBrowserForceResetQueryParam[];
   logger: ILogger;
 }): boolean {
-  if (typeof window === "undefined") return false;
+  if (globalThis.window === undefined) return false;
 
   const searchParams = getWindowSearchParams();
   if (searchParams) {
@@ -239,7 +281,7 @@ function needsMigration(params: {
     }
   }
 
-  const localVersion = window.localStorage.getItem(
+  const localVersion = globalThis.window.localStorage.getItem(
     getSchemaVersionStorageKey(params.storage)
   );
   if (localVersion === null) return false;
@@ -267,8 +309,8 @@ function clearMigrationParams(
   forceResetQueryParams: IBrowserForceResetQueryParam[],
   logger: ILogger
 ): void {
-  if (typeof window === "undefined") return;
-  const url = new URL(window.location.href);
+  if (globalThis.window === undefined) return;
+  const url = new URL(globalThis.window.location.href);
   let changed = false;
   for (const entry of forceResetQueryParams) {
     if (url.searchParams.has(entry.key)) {
@@ -277,7 +319,7 @@ function clearMigrationParams(
     }
   }
   if (!changed) return;
-  window.history.replaceState({}, "", url.toString());
+  globalThis.window.history.replaceState({}, "", url.toString());
   logger.info("Migration URL parameters cleared");
 }
 
@@ -285,15 +327,20 @@ function setLocalSchemaVersion(
   storage: IBrowserSqliteStorageConfig,
   version: string
 ): void {
-  if (typeof window === "undefined") return;
-  window.localStorage.setItem(getSchemaVersionStorageKey(storage), version);
+  if (globalThis.window === undefined) return;
+  globalThis.window.localStorage.setItem(
+    getSchemaVersionStorageKey(storage),
+    version
+  );
 }
 
 function getLocalSchemaVersion(
   storage: IBrowserSqliteStorageConfig
 ): string | null {
-  if (typeof window === "undefined") return null;
-  return window.localStorage.getItem(getSchemaVersionStorageKey(storage));
+  if (globalThis.window === undefined) return null;
+  return globalThis.window.localStorage.getItem(
+    getSchemaVersionStorageKey(storage)
+  );
 }
 
 function clearLastSyncTimestampForUser(
@@ -324,17 +371,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function toSqlValue(value: unknown): SqlValue {
-  if (value === null || typeof value === "undefined") return null;
+  if (value === null || value === undefined) return null;
   if (typeof value === "string") return value;
   if (typeof value === "number") return value;
   if (typeof value === "boolean") return value ? 1 : 0;
   if (value instanceof Uint8Array) return value;
 
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+  if (typeof value === "bigint") return value.toString();
+  // Report unserializable backup data instead of writing "[object Object]".
+  const encoded = JSON.stringify(value);
+  if (encoded === undefined) throw new TypeError("Unsupported SQLite value");
+  return encoded;
 }
 
 function parseRowIdToPkObject(
@@ -356,7 +403,7 @@ function parseRowIdToPkObject(
   }
 
   if (typeof primaryKeyValue !== "string") {
-    throw new Error(
+    throw new TypeError(
       `Expected JSON rowId for composite PK table ${tableName}, got string rowId`
     );
   }
@@ -503,109 +550,68 @@ function createOutboxBackup(
   };
 }
 
+function replayItem(
+  db: SqliteRawDatabase,
+  schema: SyncSchemaDescription,
+  item: IOutboxBackupItem
+) {
+  const { tableName, rowData } = item;
+  const meta = schema.tableRegistry[tableName];
+  if (!meta) return false;
+  const existing = getExistingColumns(db, tableName);
+  const keys =
+    typeof meta.primaryKey === "string" ? [meta.primaryKey] : meta.primaryKey;
+  if (!keys.length || !keys.every((key) => existing.has(key))) return false;
+
+  if (item.operation.toLowerCase() === "delete") {
+    const pk = parseRowIdToPkObject(schema, tableName, item.rowId);
+    // A partial composite key could delete several unrelated rows.
+    if (!keys.every((key) => Object.hasOwn(pk, key)))
+      throw new Error("Incomplete backup delete key");
+    const where = keys.map((key) => `"${key}" = ?`).join(" AND ");
+    db.run(
+      `DELETE FROM "${tableName}" WHERE ${where}`,
+      keys.map((key) => toSqlValue(pk[key]))
+    );
+    return true;
+  }
+
+  if (!rowData) return false;
+  const row = filterRowDataToExistingColumns(rowData, existing);
+  const columns = Object.keys(row);
+  if (!columns.length) return false;
+  const quoted = (name: string) => `"${name}"`;
+  const updates = columns
+    .filter((name) => !keys.includes(name))
+    .map((name) => `"${name}" = excluded."${name}"`);
+  const action = updates.length
+    ? `UPDATE SET ${updates.join(", ")}`
+    : "NOTHING";
+  db.run(
+    `INSERT INTO "${tableName}" (${columns.map(quoted).join(", ")})
+     VALUES (${columns.map(() => "?").join(", ")})
+     ON CONFLICT(${keys.map(quoted).join(", ")}) DO ${action}`,
+    columns.map((key) => toSqlValue(row[key]))
+  );
+  return true;
+}
+
 function replayOutboxBackup(
   db: SqliteRawDatabase,
-  syncSchema: SyncSchemaDescription,
+  schema: SyncSchemaDescription,
   backup: IOutboxBackup
-): { applied: number; skipped: number; errors: string[] } {
+) {
   const errors: string[] = [];
   let applied = 0;
-  let skipped = 0;
-
   for (const item of backup.items) {
     try {
-      const tableName = item.tableName;
-      if (!(tableName in syncSchema.tableRegistry)) {
-        skipped += 1;
-        continue;
-      }
-
-      const existingColumns = getExistingColumns(db, tableName);
-      if (existingColumns.size === 0) {
-        skipped += 1;
-        continue;
-      }
-
-      const meta = syncSchema.tableRegistry[tableName];
-      const pkCols = Array.isArray(meta.primaryKey)
-        ? meta.primaryKey
-        : [meta.primaryKey];
-
-      if (item.operation.toLowerCase() === "delete") {
-        const pk = parseRowIdToPkObject(syncSchema, tableName, item.rowId);
-        const whereCols = pkCols.filter((column) => column in pk);
-        if (whereCols.length === 0) {
-          skipped += 1;
-          continue;
-        }
-
-        const where = whereCols
-          .map((column) => `"${column}" = ?`)
-          .join(" AND ");
-        const stmt = db.prepare(`DELETE FROM "${tableName}" WHERE ${where}`);
-        stmt.bind(whereCols.map((column) => toSqlValue(pk[column])));
-        try {
-          stmt.step();
-          applied += 1;
-        } finally {
-          stmt.free();
-        }
-        continue;
-      }
-
-      if (!item.rowData) {
-        skipped += 1;
-        continue;
-      }
-
-      const rowData = filterRowDataToExistingColumns(
-        item.rowData,
-        existingColumns
-      );
-      const columns = Object.keys(rowData);
-      if (columns.length === 0) {
-        skipped += 1;
-        continue;
-      }
-
-      const columnList = columns.map((column) => `"${column}"`).join(", ");
-      const placeholders = columns.map(() => "?").join(", ");
-      const conflictColumns = pkCols
-        .filter((column) => existingColumns.has(column))
-        .map((column) => `"${column}"`)
-        .join(", ");
-
-      if (conflictColumns.length === 0) {
-        skipped += 1;
-        continue;
-      }
-
-      const updateColumns = columns
-        .filter((column) => !pkCols.includes(column))
-        .map((column) => `"${column}" = excluded."${column}"`)
-        .join(", ");
-
-      const sql =
-        updateColumns.length > 0
-          ? `INSERT INTO "${tableName}" (${columnList}) VALUES (${placeholders}) ON CONFLICT(${conflictColumns}) DO UPDATE SET ${updateColumns}`
-          : `INSERT INTO "${tableName}" (${columnList}) VALUES (${placeholders}) ON CONFLICT(${conflictColumns}) DO NOTHING`;
-
-      const stmt = db.prepare(sql);
-      stmt.bind(columns.map((column) => toSqlValue(rowData[column])));
-      try {
-        stmt.step();
-        applied += 1;
-      } finally {
-        stmt.free();
-      }
+      if (replayItem(db, schema, item)) applied++;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errors.push(`${item.tableName}:${item.rowId}: ${message}`);
-      skipped += 1;
     }
   }
-
-  return { applied, skipped, errors };
+  return { applied, skipped: backup.items.length - applied, errors };
 }
 
 function getTriggerConfigs(
@@ -703,8 +709,8 @@ function createTriggersForTable(
       CREATE TRIGGER trg_${tableName}_auto_modified
       AFTER UPDATE ON ${tableName}
       FOR EACH ROW
-      WHEN NEW.last_modified_at = OLD.last_modified_at
-        OR NEW.last_modified_at IS NULL
+      WHEN (NEW.last_modified_at = OLD.last_modified_at
+        OR NEW.last_modified_at IS NULL) AND (SELECT disabled FROM sync_trigger_control WHERE id=1)=0
       BEGIN
         UPDATE ${tableName}
         SET last_modified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
@@ -771,8 +777,24 @@ function installSyncTriggers(
   createSyncTriggerControlTable(db);
   createSyncPushQueueTable(db);
 
+  const tracked = Object.values(syncSchema.tableRegistry).some(
+    (m) => m.rowSync
+  );
   for (const config of getTriggerConfigs(syncSchema)) {
     createTriggersForTable(db, config);
+    // A parent delete (including a legacy parent) must not silently cascade
+    // through a pending child while the normal queue triggers are suppressed.
+    const { tableName, primaryKey } = config;
+    for (const op of ["DELETE", "UPDATE"]) {
+      const trigger = `trg_${tableName}_guard_${op}`;
+      db.run(`DROP TRIGGER IF EXISTS ${trigger}`);
+      if (!tracked) continue;
+      db.run(`CREATE TRIGGER ${trigger} BEFORE ${op} ON ${tableName}
+ WHEN (SELECT disabled FROM sync_trigger_control WHERE id=1)=1
+ AND EXISTS (SELECT 1 FROM sync_push_queue WHERE table_name='${tableName}'
+ AND row_id=CAST(${generateRowIdExpression(primaryKey, "OLD")} AS TEXT))
+ BEGIN SELECT RAISE(ABORT,'Pending local edit: ${tableName}'); END`);
+    }
   }
 }
 
@@ -828,10 +850,13 @@ async function saveToIndexedDB(
           };
           transaction.onerror = () => {
             upgradeDb.close();
-            reject(transaction.error);
+            reject(
+              transaction.error ?? new Error("IndexedDB transaction failed")
+            );
           };
         };
-        upgradeRequest.onerror = () => reject(upgradeRequest.error);
+        upgradeRequest.onerror = () =>
+          reject(upgradeRequest.error ?? new Error("IndexedDB upgrade failed"));
         return;
       }
 
@@ -843,11 +868,12 @@ async function saveToIndexedDB(
       };
       transaction.onerror = () => {
         db.close();
-        reject(transaction.error);
+        reject(transaction.error ?? new Error("IndexedDB transaction failed"));
       };
     };
 
-    request.onerror = () => reject(request.error);
+    request.onerror = () =>
+      reject(request.error ?? new Error("IndexedDB open failed"));
   });
 }
 
@@ -882,11 +908,12 @@ async function loadFromIndexedDB(
       };
       getRequest.onerror = () => {
         db.close();
-        reject(getRequest.error);
+        reject(getRequest.error ?? new Error("IndexedDB read failed"));
       };
     };
 
-    request.onerror = () => reject(request.error);
+    request.onerror = () =>
+      reject(request.error ?? new Error("IndexedDB open failed"));
   });
 }
 
@@ -914,11 +941,12 @@ async function deleteFromIndexedDB(
       };
       transaction.onerror = () => {
         db.close();
-        reject(transaction.error);
+        reject(transaction.error ?? new Error("IndexedDB transaction failed"));
       };
     };
 
-    request.onerror = () => reject(request.error);
+    request.onerror = () =>
+      reject(request.error ?? new Error("IndexedDB open failed"));
   });
 }
 
@@ -939,11 +967,11 @@ function encodeDatabaseVersion(version: number): Uint8Array {
   return bytes;
 }
 
-async function clearSyncableTablesForMigration(
+function clearSyncableTablesForMigration(
   db: BrowserSqliteDatabase,
   syncSchema: SyncSchemaDescription,
   logger: ILogger
-): Promise<void> {
+): void {
   logger.info("Schema migration detected - clearing local sync tables...");
   const orderedTables = [...syncSchema.syncableTables].sort(
     (left, right) =>
@@ -951,17 +979,17 @@ async function clearSyncableTablesForMigration(
       (syncSchema.tableSyncOrder[left] ?? 0)
   );
 
-  await db.run("PRAGMA foreign_keys = OFF");
+  db.run("PRAGMA foreign_keys = OFF");
   try {
     for (const tableName of orderedTables) {
       try {
-        await db.run(`DELETE FROM "${tableName}"`);
+        db.run(`DELETE FROM "${tableName}"`);
       } catch (error) {
         logger.warn(`Failed to clear table ${tableName}`, error);
       }
     }
   } finally {
-    await db.run("PRAGMA foreign_keys = ON");
+    db.run("PRAGMA foreign_keys = ON");
   }
 }
 
@@ -1104,20 +1132,7 @@ export function createBrowserSqliteClient<
         config.storage.indexedDbStore,
         getOutboxBackupKey(userId)
       );
-      if (backupBytes) {
-        const backup: unknown = decodeJsonFromBytes(backupBytes);
-        if (
-          typeof backup !== "object" ||
-          backup === null ||
-          !("version" in backup) ||
-          backup.version !== 1 ||
-          !("items" in backup) ||
-          !Array.isArray(backup.items) ||
-          backup.items.length > 0
-        ) {
-          throw new BrowserSqliteMigrationBlockedError("backup");
-        }
-      }
+      if (backupBytes) assertEmptyBackup(backupBytes);
       if (!existingData) return;
 
       // Never attach this old-schema snapshot to the new Drizzle client or run
@@ -1128,7 +1143,11 @@ export function createBrowserSqliteClient<
         snapshot.exec(
           "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
         )[0]?.values ?? [];
-      const names = tables.map((row) => String(row[0]));
+      const names = tables.map(([name]) => {
+        if (typeof name !== "string")
+          throw new TypeError("Invalid SQLite table name");
+        return name;
+      });
       if (names.includes("sync_push_queue")) {
         // Successful writes are removed by markOutboxCompleted. Any remaining
         // row, including an unknown/legacy status, must prevent data loss.
@@ -1143,6 +1162,7 @@ export function createBrowserSqliteClient<
       // Require consumer preservation approval even for newly syncable tables.
       for (const tableName of names) {
         if (
+          tableName === "oosync_checkpoints" ||
           tableName.startsWith("sqlite_") ||
           tableName === "sync_push_queue" ||
           tableName === "sync_trigger_control"
@@ -1188,26 +1208,6 @@ export function createBrowserSqliteClient<
     } catch (error) {
       logger.warn("Failed to back up outbox before migration/recreate", error);
     }
-  }
-
-  function isDbInitAbortedError(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error);
-    return (
-      message.includes("Database initialization aborted") ||
-      message.includes("clearDb() was called during initialization")
-    );
-  }
-
-  function isTransientDbInitError(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error);
-    return (
-      message.includes("Failed to fetch") ||
-      message.includes("NetworkError") ||
-      message.includes("ERR_INTERNET_DISCONNECTED") ||
-      message.includes("The network connection was lost") ||
-      message.includes("Load failed") ||
-      message.includes("callback is no longer runnable")
-    );
   }
 
   async function initializeDb(userId: string): Promise<BrowserSqliteDatabase> {
@@ -1392,7 +1392,7 @@ export function createBrowserSqliteClient<
               userId,
             });
           } else {
-            await clearSyncableTablesForMigration(
+            clearSyncableTablesForMigration(
               drizzleDb,
               config.syncSchema,
               logger
@@ -1579,19 +1579,19 @@ export function createBrowserSqliteClient<
       }
     };
 
-    window.addEventListener("beforeunload", persistHandler);
+    globalThis.window.addEventListener("beforeunload", persistHandler);
     const visibilityHandler = (): void => {
       if (document.hidden) {
         persistHandler();
       }
     };
     document.addEventListener("visibilitychange", visibilityHandler);
-    const intervalId = window.setInterval(persistHandler, 30_000);
+    const intervalId = globalThis.setInterval(persistHandler, 30_000);
 
     return () => {
-      window.removeEventListener("beforeunload", persistHandler);
+      globalThis.window.removeEventListener("beforeunload", persistHandler);
       document.removeEventListener("visibilitychange", visibilityHandler);
-      window.clearInterval(intervalId);
+      globalThis.clearInterval(intervalId);
     };
   }
 

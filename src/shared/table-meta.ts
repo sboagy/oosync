@@ -16,6 +16,7 @@ export type ChangeCategory = string | null;
  * Consumers are free to extend this shape in their own layer.
  */
 export interface ITableMeta {
+  rowSync?: import("./row-sync").RowContract;
   /** Primary key column(s) in snake_case */
   primaryKey: string | readonly string[];
   /** Unique constraint columns for UPSERT (snake_case), null if none */

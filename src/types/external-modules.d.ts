@@ -1,3 +1,7 @@
+/**
+ * Declare the external client and database APIs used by the portable runtime.
+ */
+
 declare module "@supabase/supabase-js" {
   export type RealtimeSubscribeStatus =
     | "SUBSCRIBED"
@@ -35,6 +39,7 @@ declare module "@supabase/supabase-js" {
   }
 
   export interface Session {
+    user?: { id: string };
     access_token: string;
   }
 

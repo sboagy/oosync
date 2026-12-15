@@ -1,3 +1,8 @@
+/**
+ * Generate modules from temporary Postgres schemas and check how foreign
+ * keys, dependency order and table metadata reach the consumer's code.
+ */
+
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -270,4 +275,91 @@ test("strict generation rejects a cross-schema composite target even when its na
       );
     });
   });
+});
+
+test("opt-in SQL emission, read-only checks, strategy swap and trusted output boundaries", async () => {
+  for (const strategy of ["revision", "snapshot"]) {
+    await fixture(async ({ schema, directory, outputs, generate }) => {
+      await client.unsafe(`CREATE TABLE ${schema}.sync_change_log(table_name text PRIMARY KEY,changed_at text NOT NULL);
+ CREATE TABLE ${schema}.bookmark(bookmark_ref uuid PRIMARY KEY,reader_ref uuid NOT NULL,last_modified_at text NOT NULL);
+ CREATE TABLE ${schema}.reading(volume_ref text,session_ref integer,account_ref text NOT NULL,last_modified_at text NOT NULL,primary key(volume_ref,session_ref));
+ CREATE FUNCTION ${schema}.touch() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+ INSERT INTO ${schema}.sync_change_log(table_name,changed_at) VALUES(TG_TABLE_NAME,to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+ ON CONFLICT(table_name) DO UPDATE SET changed_at=excluded.changed_at;RETURN NULL;END$$;
+ CREATE TRIGGER touch AFTER INSERT OR UPDATE OR DELETE ON ${schema}.bookmark FOR EACH ROW EXECUTE FUNCTION ${schema}.touch();
+ CREATE TRIGGER touch AFTER INSERT OR UPDATE OR DELETE ON ${schema}.reading FOR EACH ROW EXECUTE FUNCTION ${schema}.touch();`);
+      const tableRules = {
+        bookmark: { kind: "eqUserId", column: "reader_ref" },
+        reading: { kind: "eqUserId", column: "account_ref" },
+      };
+      const config = {
+        outputs,
+        tableMeta: { syncableTables: ["bookmark", "reading"] },
+        worker: { config: { pull: { tableRules } } },
+        incrementalSync: {
+          tables: {
+            bookmark: { strategy },
+            reading: {
+              strategy: strategy === "revision" ? "snapshot" : "revision",
+            },
+          },
+        },
+      };
+      const write = () =>
+        writeFile(path.join(directory, "config.json"), JSON.stringify(config));
+      await write();
+      const file = path.join(directory, "delivery.sql"),
+        flag = `--emit-incremental-migration=${file}`;
+      await assert.rejects(generate("--check"), /Missing or mismatched/);
+      await assert.rejects(generate(), /Missing or mismatched/);
+      await assert.rejects(generate(flag, "--check"), /Migration emission/);
+      tableRules.bookmark.kind = "publicOnly";
+      await write();
+      await assert.rejects(generate(flag), /eqUserId/);
+      tableRules.bookmark.kind = "eqUserId";
+      await write();
+      await generate(flag);
+      await assert.rejects(readFile(outputs.sqliteSchemaFile), /ENOENT/);
+      await assert.rejects(generate(flag), /EEXIST/);
+      const migration = await readFile(file, "utf8");
+      assert.match(migration.split("BEGIN;", 1)[0], /change capture/i);
+      await client.unsafe(migration);
+      await generate();
+      await generate("--check");
+      for (const output of Object.values(outputs)) {
+        const header = (await readFile(output, "utf8")).split("Source:", 1)[0];
+        // A generated warning alone does not explain the module's purpose.
+        assert.match(header, /^ \* [A-Z][a-z]+ .+/m, output);
+      }
+      for (const f of [
+        outputs.sqliteSchemaFile,
+        outputs.workerPgSchemaFile,
+        outputs.tableMetaFile,
+      ]) {
+        const data = await readFile(f, "utf8");
+        assert.doesNotMatch(
+          data,
+          /oosync_revision|oosyncRevision|history_id|lastRemovalRevision/
+        );
+      }
+      const meta = (await import(pathToFileURL(outputs.tableMetaFile)))
+        .TABLE_REGISTRY_CORE;
+      assert.equal(meta.bookmark.rowSync.strategy, strategy);
+      assert.deepEqual(
+        meta.reading.rowSync.keys.map((k) => k.type),
+        ["text", "integer"]
+      );
+      await writeFile(outputs.sqliteSchemaFile, "stale");
+      await assert.rejects(
+        generate("--check"),
+        /stale|drift|out of date|differ|up.to.date|mismatch/i
+      );
+      assert.equal(await readFile(outputs.sqliteSchemaFile, "utf8"), "stale");
+      await client.unsafe(
+        `ALTER TABLE ${schema}.bookmark DISABLE TRIGGER oosync_reset`
+      );
+      await assert.rejects(generate("--check"), /mismatched capture/);
+      assert.equal(await readFile(outputs.sqliteSchemaFile, "utf8"), "stale");
+    });
+  }
 });
