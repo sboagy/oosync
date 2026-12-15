@@ -45,14 +45,14 @@
   "dependencies": {
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "drizzle-orm": "^0.45.4",
-    "jose": "^6.2.19",
+    "jose": "^6.3.0",
     "postgres": "^4.2.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
-    "@cloudflare/workers-types": "^5.20261201.1",
+    "@biomejs/biome": "^2.6.10",
+    "@cloudflare/workers-types": "^5.20261209.1",
     "@types/node": "^26.6.11",
-    "fake-indexeddb": "^6.2.8",
+    "fake-indexeddb": "^6.2.9",
     "tsx": "^4.23.15",
     "typescript": "7.0.2",
     "vitest": "^5.1.2"
