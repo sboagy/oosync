@@ -50,7 +50,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
-    "@cloudflare/workers-types": "^5.20261209.1",
+    "@cloudflare/workers-types": "^5.20261211.1",
     "@types/node": "^26.6.11",
     "fake-indexeddb": "^6.2.9",
     "tsx": "^4.23.15",
