@@ -123,12 +123,25 @@ export async function generateCapture(
     throw new Error(
       "Expected enabled strategies and a new SQL path without --check"
     );
-  const db = postgres(args.databaseUrl, { max: 1, prepare: false });
+  const db = postgres(args.databaseUrl, {
+    max: 1,
+    prepare: false,
+    onnotice: () => {},
+  });
+  // Keep our validation messages, but never relay server diagnostics or SQL.
+  async function query(statement: string) {
+    try {
+      return await db.unsafe(statement);
+    } catch {
+      throw new Error(
+        "Could not check change capture. Check the connection and schema privileges."
+      );
+    }
+  }
   try {
     const log = `${identifier(args.schema)}.sync_change_log`;
     if (
-      !(await db.unsafe(`select 1 where to_regclass('${log}') is not null`))
-        .length
+      !(await query(`select 1 where to_regclass('${log}') is not null`)).length
     )
       throw new Error(
         "Missing prerequisite sync_change_log(table_name text PRIMARY KEY, changed_at text NOT NULL)"
@@ -138,7 +151,7 @@ export async function generateCapture(
         const rule = policies?.[table];
         if (!tables.includes(table) || rule?.kind !== "eqUserId")
           throw new Error(`Tracked table requires eqUserId: ${table}`);
-        const [row] = await db.unsafe(
+        const [row] = await query(
           catalogQuery(args.schema, table, rule.column)
         );
         if (!row)
@@ -150,7 +163,7 @@ export async function generateCapture(
           strategy: options.tables[table].strategy,
         } as RowContract;
         validateContract(c, registry[table].primaryKey);
-        const [state] = await db.unsafe(`select (${prerequisites(c)}) valid,
+        const [state] = await query(`select (${prerequisites(c)}) valid,
        exists(select from pg_attribute where attrelid='${log}'::regclass and attname in ('revision','last_removal_revision','history_id') and not attisdropped) installed,
        exists(select from pg_attribute where attrelid='"${c.schema}"."${c.table}"'::regclass and attname='oosync_revision' and not attisdropped) reserved`);
         if (!state.valid)
@@ -163,7 +176,7 @@ export async function generateCapture(
           !migration &&
           (!state.installed ||
             state.reserved !== (c.strategy === "revision") ||
-            !(await db.unsafe(checkQuery(c))).length)
+            !(await query(checkQuery(c))).length)
         )
           throw new Error(`Missing or mismatched capture: ${table}`);
         registry[table].rowSync = c;

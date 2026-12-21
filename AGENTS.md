@@ -4,6 +4,10 @@ Scope: repository-wide instructions for the oosync codebase.
 
 Global execution guardrails live in `.github/copilot-instructions.md`. `ARCHITECTURE.md` is the top-level cross-cutting architecture guide for this repository and should be read before making changes that affect codegen, runtime boundaries, public exports, or worker behavior.
 
+## Credential handling
+
+Pass database credentials to codegen through `OOSYNC_DATABASE_URL` only. Keep them out of arguments, diagnostics, formatter and generator subprocesses. Test with fake values and never print raw database errors.
+
 ## File descriptions across the Rhizome ecosystem
 
 When creating or changing a file, check that a reviewer can tell its purpose from the top. Add a concise description if missing and correct stale descriptions. For larger files, name the main parts and explain how they work together. Include tests, scripts and generated code.
