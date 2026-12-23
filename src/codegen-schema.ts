@@ -49,39 +49,30 @@ function resolveBiomeBin(): string {
 }
 
 function formatWithBiome(targetPath: string, content: string): string {
-  const biomeBin = resolveBiomeBin();
-  const tempDir = fs.mkdtempSync(path.join(process.cwd(), ".codegen-biome-"));
-  const tempFile = path.join(
-    tempDir,
-    `format${path.extname(targetPath) || ".ts"}`
-  );
-
-  try {
-    fs.writeFileSync(tempFile, content, "utf8");
-    const result = spawnSync(biomeBin, ["format", "--write", tempFile], {
+  // Preserve the formatter's project settings and file type without creating
+  // scratch directories that a restricted workspace may refuse to remove.
+  const filename = `format${path.extname(targetPath) || ".ts"}`;
+  const result = spawnSync(
+    resolveBiomeBin(),
+    ["format", `--stdin-file-path=${filename}`],
+    {
+      input: content,
       encoding: "utf8",
       env: buildEnvironment(process.env),
       stdio: "pipe",
-    });
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      const stderr = result.stderr ? String(result.stderr) : "";
-      throw new Error(
-        `Biome format failed for ${targetPath}: ${stderr || "unknown error"}`
-      );
+      maxBuffer: Math.max(1024 * 1024, Buffer.byteLength(content) * 4),
     }
-
-    const formatted = fs.readFileSync(tempFile, "utf8");
-    if (content.length > 0 && formatted.length === 0) {
-      throw new Error(
-        `Biome format produced empty output for ${targetPath} with non-empty input.`
-      );
-    }
-
-    return formatted;
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`Biome format failed for ${targetPath}.`);
   }
+  if (content.length > 0 && result.stdout.length === 0) {
+    throw new Error(
+      `Biome format produced empty output for ${targetPath} with non-empty input.`
+    );
+  }
+  return result.stdout;
 }
 
 function resolveDrizzleKitBin(): string {
