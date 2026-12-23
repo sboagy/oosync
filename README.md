@@ -101,8 +101,10 @@ The codegen script prefers a safe local default.
 - `--emit-incremental-migration=path.sql` writes the [initial capture migration](#opting-into-incremental-delivery) alone.
 - `--lenient`: skip some strict schema assertions
 - `--schema=public`: which Postgres schema to introspect
-- `--databaseUrl=postgresql://...`: override DB url
+- `--databaseUrl` accepts a password-free PostgreSQL URL, including a host list, without query options. Use `OOSYNC_DATABASE_URL` from a scoped secret provider for configured connections. Never expand it into a CLI argument.
 - `--config=path/to/oosync.codegen.config.json`: override config location
+
+Use file-based schema and output paths in the SQLite Drizzle config. Codegen passes only basic runtime settings to Drizzle and Biome, so custom shell variables and database credentials are unavailable to those tools.
 
 Composite foreign keys within the selected schema are emitted as SQLite table-level
 constraints, preserving column order and update/delete actions. Strict generation

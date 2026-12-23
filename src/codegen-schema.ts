@@ -10,6 +10,7 @@ import * as path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import postgres from "postgres";
+import { buildEnvironment, databaseOverride } from "./codegen/credentials";
 import { orderSyncableTablesByDependency } from "./codegen/table-order";
 import { type CaptureOptions, generateCapture } from "./row-sync-migration";
 import type { RowContract } from "./shared/row-sync";
@@ -48,38 +49,30 @@ function resolveBiomeBin(): string {
 }
 
 function formatWithBiome(targetPath: string, content: string): string {
-  const biomeBin = resolveBiomeBin();
-  const tempDir = fs.mkdtempSync(path.join(process.cwd(), ".codegen-biome-"));
-  const tempFile = path.join(
-    tempDir,
-    `format${path.extname(targetPath) || ".ts"}`
-  );
-
-  try {
-    fs.writeFileSync(tempFile, content, "utf8");
-    const result = spawnSync(biomeBin, ["format", "--write", tempFile], {
+  // Preserve the formatter's project settings and file type without creating
+  // scratch directories that a restricted workspace may refuse to remove.
+  const filename = `format${path.extname(targetPath) || ".ts"}`;
+  const result = spawnSync(
+    resolveBiomeBin(),
+    ["format", `--stdin-file-path=${filename}`],
+    {
+      input: content,
       encoding: "utf8",
+      env: buildEnvironment(process.env),
       stdio: "pipe",
-    });
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      const stderr = result.stderr ? String(result.stderr) : "";
-      throw new Error(
-        `Biome format failed for ${targetPath}: ${stderr || "unknown error"}`
-      );
+      maxBuffer: Math.max(1024 * 1024, Buffer.byteLength(content) * 4),
     }
-
-    const formatted = fs.readFileSync(tempFile, "utf8");
-    if (content.length > 0 && formatted.length === 0) {
-      throw new Error(
-        `Biome format produced empty output for ${targetPath} with non-empty input.`
-      );
-    }
-
-    return formatted;
-  } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`Biome format failed for ${targetPath}.`);
   }
+  if (content.length > 0 && result.stdout.length === 0) {
+    throw new Error(
+      `Biome format produced empty output for ${targetPath} with non-empty input.`
+    );
+  }
+  return result.stdout;
 }
 
 function resolveDrizzleKitBin(): string {
@@ -94,6 +87,7 @@ function runDrizzleKitGenerate(drizzleConfigPath: string): void {
   const bin = resolveDrizzleKitBin();
   const result = spawnSync(bin, ["generate", "--config", drizzleConfigPath], {
     encoding: "utf8",
+    env: buildEnvironment(process.env),
     stdio: "inherit",
     cwd: process.cwd(),
   });
@@ -317,7 +311,9 @@ function parseArgs(argv: string[]): IArgs {
   const schema = schemaArg ? schemaArg.split("=", 2)[1] : "public";
 
   const urlArg = argv.find((a) => a.startsWith("--databaseUrl="));
-  const databaseUrl = urlArg ? urlArg.split("=", 2)[1] : DEFAULT_DATABASE_URL;
+  const databaseUrl = urlArg
+    ? databaseOverride(urlArg.slice("--databaseUrl=".length))
+    : DEFAULT_DATABASE_URL;
 
   const configArg = argv.find((a) => a.startsWith("--config="));
   const configPath = configArg ? configArg.split("=", 2)[1] : null;
@@ -931,6 +927,7 @@ async function introspect(params: {
   viewColumnComments: IViewColumnCommentRow[];
 }> {
   const sql = postgres(params.databaseUrl, {
+    onnotice: () => {},
     prepare: false,
     max: 1,
   });
@@ -3120,6 +3117,17 @@ async function main(): Promise<void> /* NOSONAR - codegen orchestration is inten
   const raw = await introspect({
     databaseUrl: args.databaseUrl,
     schema: args.schema,
+  }).catch((error: unknown) => {
+    const code =
+      error instanceof Error &&
+      "code" in error &&
+      typeof error.code === "string" &&
+      /^[A-Z0-9_]{3,32}$/.test(error.code)
+        ? error.code
+        : "unknown";
+    throw new Error(
+      `Database introspection failed (${code}). Check the connection and schema privileges.`
+    );
   });
   const domain = (r: { table_name: string; column_name: string }) =>
     !config.incrementalSync ||
@@ -3606,6 +3614,8 @@ try {
   await main();
 } catch (err) {
   // eslint-disable-next-line no-console
-  console.error(err);
+  console.error(
+    err instanceof Error ? err.message : "Schema generation failed"
+  );
   process.exit(1);
 }
