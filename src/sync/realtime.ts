@@ -37,10 +37,7 @@ export interface RealtimeConfig {
 }
 
 export type RealtimeStatus =
-  | "connected"
-  | "disconnected"
-  | "error"
-  | "connecting";
+  "connected" | "disconnected" | "error" | "connecting";
 
 export interface RealtimeState {
   status: RealtimeStatus;

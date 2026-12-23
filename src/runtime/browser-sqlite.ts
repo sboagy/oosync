@@ -66,10 +66,7 @@ export interface IBrowserSqliteHookContext {
 }
 
 export type BrowserSqliteMigrationBlockReason =
-  | "outbox"
-  | "backup"
-  | "local_data"
-  | "inspection_failed";
+  "outbox" | "backup" | "local_data" | "inspection_failed";
 
 /** A destructive upgrade was refused; the persisted database is untouched. */
 export class BrowserSqliteMigrationBlockedError extends Error {

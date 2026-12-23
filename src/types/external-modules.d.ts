@@ -4,11 +4,7 @@
 
 declare module "@supabase/supabase-js" {
   export type RealtimeSubscribeStatus =
-    | "SUBSCRIBED"
-    | "TIMED_OUT"
-    | "CHANNEL_ERROR"
-    | "CLOSED"
-    | string;
+    "SUBSCRIBED" | "TIMED_OUT" | "CHANNEL_ERROR" | "CLOSED" | string;
 
   export interface RealtimePostgresChangesPayload<
     TRecord extends Record<string, unknown>,

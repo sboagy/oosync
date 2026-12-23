@@ -459,8 +459,7 @@ function isTimestampLikePgType(pgType: string): boolean {
 }
 
 type ParsedPgDefault =
-  | { kind: "default"; value: string }
-  | { kind: "$defaultFn"; value: string };
+  { kind: "default"; value: string } | { kind: "$defaultFn"; value: string };
 
 function parseUuidDefault(
   pgType: string,
