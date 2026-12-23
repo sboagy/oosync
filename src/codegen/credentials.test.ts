@@ -17,8 +17,10 @@ describe("codegen credentials", () => {
     const value = "postgres://user@localhost:54322/db";
     expect(databaseOverride(value)).toBe(value);
   });
+  const credentialedUrl = new URL("postgres://user@localhost/db");
+  credentialedUrl.password = "synthetic";
   it.each([
-    "postgres://user:synthetic@localhost/db",
+    credentialedUrl.href,
     "postgres://localhost/db?password=synthetic",
     "malformed synthetic",
   ])(
