@@ -248,6 +248,12 @@ The generator produces **opinionated defaults** based on schema heuristics, then
 
 Important detail: worker sanitization rules operate on **payload prop names** (camelCase), not raw DB column names.
 
+#### Optional transaction identity
+
+Set `OOSYNC_RLS_ROLE` in the trusted Worker environment to the name of a restricted Postgres role. Omit the setting to retain the connection's existing behavior. An empty or unusable role fails the request. Use a dedicated, non-owner login permitted to assume only the required role. Check table policies, inherited grants and privileged functions in the consuming application. This setting does not create roles, grants or policies.
+
+Before any sync work, the Worker sets the effective role and transaction-local `request.jwt.claim.sub`, `request.jwt.claim.role` and `request.jwt.claims`. The JSON contains the verified subject, configured role and verified boolean `is_anonymous` when present. Consumers requiring this distinction must handle a missing claim explicitly. No raw token or other claims are forwarded. The database role must have neither superuser nor RLS bypass rights. Retain explicit ownership filters.
+
 #### RPC pull-rule `paramMap`
 
 For pull rules with `kind: "rpc"`, use `paramMap` (not `params`) to bind each RPC argument explicitly.
@@ -286,7 +292,8 @@ Supported binding sources:
 
 Override precedence:
 
-- If `rpcParamOverrides` provides a value for a param, that value wins.
+- `authUserId` always comes from the verified token. Per-request overrides for that binding are ignored.
+- For other bindings, a supplied `rpcParamOverrides` value wins.
 - Otherwise the value is resolved from `paramMap` source.
 
 Example (override only what you need):
