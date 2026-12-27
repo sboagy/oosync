@@ -21,7 +21,6 @@ import type {
   SyncResponse,
 } from "../../src/shared/protocol";
 import { rowKey } from "../../src/shared/row-keys";
-
 import { findPostgresErrorLike } from "./db-errors";
 import { debug, setDebugEnabled } from "./debug";
 import { checkPolicy, negotiate, readStreams, verifyCapture } from "./row-sync";
@@ -34,6 +33,7 @@ import type {
   WorkerTransaction,
 } from "./sync-schema";
 import { createSyncSchema, pullRuleProtectedProps } from "./sync-schema";
+import { establishIdentity, type SyncIdentity } from "./transaction-identity";
 import { applyUpsert, validateMutableNaturalKeys } from "./upsert";
 
 const RPC_UNBOUNDED_PAGE_LIMIT = 2_147_483_647;
@@ -316,6 +316,8 @@ export interface Env {
   BYPASS_HYPERDRIVE?: string;
   SUPABASE_URL: string;
   SUPABASE_JWT_SECRET?: string;
+  /** Optional trusted database role for transaction-local RLS. */
+  OOSYNC_RLS_ROLE?: string;
   /** When "true", enables debug logging (console.log statements). */
   WORKER_DEBUG?: string;
   /** When "true", emits perf timing logs for sync phases. */
@@ -988,7 +990,11 @@ function resolveRpcParamsForRule(params: {
     params.ctx.rpcParamOverrides?.[params.rule.functionName] ?? {};
 
   for (const [paramName, binding] of Object.entries(params.rule.paramMap)) {
-    if (Object.hasOwn(ruleOverrides, paramName)) {
+    // An identity binding is always resolved from the verified token.
+    if (
+      binding.source !== "authUserId" &&
+      Object.hasOwn(ruleOverrides, paramName)
+    ) {
       out[paramName] = ruleOverrides[paramName];
       continue;
     }
@@ -1219,7 +1225,7 @@ async function verifyJwt(
   request: Request,
   secret: string | undefined,
   supabaseUrl: string
-): Promise<string | null> {
+): Promise<SyncIdentity | null> {
   const authHeader = request.headers.get("Authorization");
   if (!authHeader?.startsWith("Bearer ")) {
     debug.log("[AUTH] No Bearer token in Authorization header");
@@ -1235,7 +1241,7 @@ async function verifyJwt(
     );
     const algorithm = headerJson.alg;
 
-    let payload: { sub?: string };
+    let payload: { sub?: string; is_anonymous?: unknown };
 
     if (algorithm === "HS256") {
       // HS256 (Supabase CLI < 2.75): symmetric secret
@@ -1256,7 +1262,8 @@ async function verifyJwt(
     }
 
     debug.log("[AUTH] JWT verified successfully, user:", payload.sub);
-    return payload.sub ?? null;
+    if (typeof payload.sub !== "string" || !payload.sub.trim()) return null;
+    return { userId: payload.sub, anonymous: payload.is_anonymous };
   } catch (e) {
     console.error("[AUTH] JWT verification failed:", e);
     return null;
@@ -1408,17 +1415,21 @@ async function applyDelete(
   const applied = await statement.returning();
   if (applied.length) return soft ? "softDeleteApplied" : "hardDeleteApplied";
   // A zero-row delete fires no row trigger. Serialize this check with capture,
-  // including concurrent recreation. Check the complete PK across all owners.
+  // including concurrent recreation. Keep hard deletes scoped to the owner.
   await tx.execute(
     pgSql`select 1 from ${pgSql.identifier(c.schema)}.sync_change_log where table_name=${tableName} for update`
   );
   const live = await tx
     .select({ pk: primaryKeyCols[0].col })
     .from(table)
-    .where(and(...buildWhere(primaryKeyCols).whereConditions))
+    .where(
+      and(
+        ...(soft ? buildWhere(primaryKeyCols).whereConditions : whereConditions)
+      )
+    )
     .limit(1);
-  // The owner-filtered DELETE changed nothing. Confirm only the no-op
-  // when the target is absent globally. A foreign or recreated row blocks it.
+  // A surviving own row blocks confirmation. A different owner's hard-delete
+  // key must have the same outcome as an absent key, with or without RLS.
   return live.length ? "unknown" : "authorizedDeleteAlreadyAbsent";
 }
 
@@ -2381,7 +2392,8 @@ async function runSyncTransaction(params: {
 async function handleSync(params: {
   db: ReturnType<typeof drizzle>;
   payload: SyncRequest;
-  userId: string;
+  identity: SyncIdentity;
+  rlsRole?: string;
   cursorSecret?: string;
   diagnosticsEnabled: boolean;
   perfDebugEnabled: boolean;
@@ -2399,7 +2411,7 @@ async function handleSync(params: {
     !params.payload.lastSyncAt && params.payload.pullCursor
       ? await decodeCursor(
           params.payload.pullCursor,
-          params.userId,
+          params.identity.userId,
           params.cursorSecret
         )
       : undefined;
@@ -2414,7 +2426,7 @@ async function handleSync(params: {
   }
 
   debug.log(
-    `[SYNC] === Starting ${syncType} sync for user ${params.userId} ===`
+    `[SYNC] === Starting ${syncType} sync for user ${params.identity.userId} ===`
   );
   debug.log(
     `[SYNC] Request: lastSyncAt=${params.payload.lastSyncAt ?? "null"}, changes=${params.payload.changes.length}`
@@ -2422,10 +2434,13 @@ async function handleSync(params: {
 
   const rowSync = await params.db.transaction(
     async (tx) => {
+      if (params.rlsRole !== undefined) {
+        await establishIdentity(tx, params.rlsRole, params.identity);
+      }
       const result = await runSyncTransaction({
         tx,
         payload: params.payload,
-        userId: params.userId,
+        userId: params.identity.userId,
         now,
         cursorSecret: params.cursorSecret,
         initialCursor,
@@ -2537,9 +2552,9 @@ async function authorizeSyncRequest(
   env: Env,
   perfDebugEnabled: boolean,
   perfMinDurationMs: number
-): Promise<{ userId: string | null; authDurationMs: number }> {
+): Promise<{ identity: SyncIdentity | null; authDurationMs: number }> {
   const authStartedAt = Date.now();
-  const userId = await verifyJwt(
+  const identity = await verifyJwt(
     request,
     env.SUPABASE_JWT_SECRET,
     env.SUPABASE_URL
@@ -2549,9 +2564,9 @@ async function authorizeSyncRequest(
     perfDebugEnabled,
     perfMinDurationMs,
     authDurationMs,
-    `http.sync.auth authorized=${userId ? "yes" : "no"}`
+    `http.sync.auth authorized=${identity ? "yes" : "no"}`
   );
-  return { userId, authDurationMs };
+  return { identity, authDurationMs };
 }
 
 async function parseSyncPayload(
@@ -2587,7 +2602,7 @@ function appendHttpDiagnostics(
 async function runSyncWithDb(params: {
   env: Env;
   payload: SyncRequest;
-  userId: string;
+  identity: SyncIdentity;
   diagnosticsEnabled: boolean;
   perfDebugEnabled: boolean;
   perfMinDurationMs: number;
@@ -2596,7 +2611,7 @@ async function runSyncWithDb(params: {
   const {
     env,
     payload,
-    userId,
+    identity,
     diagnosticsEnabled,
     perfDebugEnabled,
     perfMinDurationMs,
@@ -2624,7 +2639,8 @@ async function runSyncWithDb(params: {
     response = await handleSync({
       db,
       payload,
-      userId,
+      identity,
+      rlsRole: env.OOSYNC_RLS_ROLE,
       cursorSecret: getCursorSecret(env),
       diagnosticsEnabled,
       perfDebugEnabled,
@@ -2659,13 +2675,13 @@ async function handleSyncPostRequest(
   debug.log(`[HTTP] POST /api/sync received`);
   perfLog(perfDebugEnabled, "http.sync.request.received");
 
-  const { userId, authDurationMs } = await authorizeSyncRequest(
+  const { identity, authDurationMs } = await authorizeSyncRequest(
     request,
     env,
     perfDebugEnabled,
     perfMinDurationMs
   );
-  if (!userId) {
+  if (!identity) {
     debug.log(`[HTTP] Unauthorized - JWT verification failed`);
     return errorResponse("Unauthorized", corsHeaders, 401);
   }
@@ -2675,7 +2691,11 @@ async function handleSyncPostRequest(
     perfDebugEnabled,
     perfMinDurationMs
   );
-  const diagnosticsEnabled = isSyncDiagnosticsEnabled(env, userId, payload);
+  const diagnosticsEnabled = isSyncDiagnosticsEnabled(
+    env,
+    identity.userId,
+    payload
+  );
   const requestDiagnostics = diagnosticsEnabled
     ? [
         `[WorkerSyncDiag] http authMs=${authDurationMs} payloadParseMs=${payloadParseDurationMs}`,
@@ -2687,7 +2707,7 @@ async function handleSyncPostRequest(
     const { response, dbCloseDurationMs } = await runSyncWithDb({
       env,
       payload,
-      userId,
+      identity,
       diagnosticsEnabled,
       perfDebugEnabled,
       perfMinDurationMs,

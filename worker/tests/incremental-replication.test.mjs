@@ -492,10 +492,15 @@ async function exercise(testContext, strategy) {
       readBoth
     );
     assert.deepEqual(mixed.trackedPushConfirmed, {
-      records: false,
+      records: true,
       items: true,
     });
-    assert.equal(mixed.tables.records.error, "unconfirmed_push");
+    // No row belonging to this caller remains at the foreign key.
+    assert.equal(mixed.tables.records.error, undefined);
+    assert.deepEqual(
+      mixed.tables.records.changes.map((row) => row.rowId),
+      ["mine"]
+    );
     const mine = (await sync([], read, 1, [], 200, readBoth)).tables.records;
     assert.equal(mine.changes[0].rowId, "mine");
     assert.equal(mine.cursor, undefined);
